@@ -1,0 +1,95 @@
+#!/usr/bin/env hacman
+# Keep a private Claude Code installation current and forward CLI arguments.
+# Discover versions through GitHub's public Atom feed, without its API.
+name: claude
+url: https://github.com/anthropics/claude-code/releases.atom
+check: version
+version-prefix: https://github.com/anthropics/claude-code/releases/tag/v
+version-suffix: "
+schedule: daily
+bin-path: claude/bin/claude
+install: |
+  set -eu
+  echo "installing Claude Code $HACMAN_VERSION (was: ${HACMAN_PREVIOUS:-none})"
+
+  # Recover the last good release if an update was interrupted.
+  previous="$PWD/.claude-previous"
+  if [ ! -d "$PWD/claude" ] && [ -d "$previous" ]; then
+    mv "$previous" "$PWD/claude"
+  fi
+  rm -rf "$previous"
+
+  # Select the official Linux binary.
+  case "$(uname -m)" in
+    x86_64|amd64) platform=linux-x64 ;;
+    aarch64|arm64) platform=linux-arm64 ;;
+    *)
+      echo "claude: unsupported architecture: $(uname -m)" >&2
+      exit 1
+      ;;
+  esac
+
+  # Claude Code ships as a standalone executable.
+  base="https://downloads.claude.ai/claude-code-releases/$HACMAN_VERSION"
+  stage="$(mktemp -d "$PWD/.claude-update.XXXXXX")"
+  trap 'rm -rf "$stage"' EXIT
+
+  mkdir -p "$stage/claude/bin"
+
+  curl -fsSL --retry 3 \
+    "$base/manifest.json" \
+    -o "$stage/manifest.json"
+
+  curl -fsSL --retry 3 \
+    "$base/$platform/claude" \
+    -o "$stage/claude/claude"
+
+  # Verify the binary against Anthropic's release manifest.
+  expected_sha256="$(
+    python3 - "$stage/manifest.json" "$platform" <<'PY'
+  import json
+  import re
+  import sys
+
+  with open(sys.argv[1]) as f:
+      manifest = json.load(f)
+
+  checksum = manifest["platforms"][sys.argv[2]]["checksum"]
+  if not re.fullmatch(r"[0-9a-fA-F]{64}", checksum):
+      raise SystemExit("invalid SHA-256 checksum in release manifest")
+
+  print(checksum)
+  PY
+  )"
+
+  printf '%s  %s\n' "$expected_sha256" "$stage/claude/claude" |
+    sha256sum -c -
+
+  chmod +x "$stage/claude/claude"
+
+  # Verify before replacing the existing installation.
+  DISABLE_UPDATES=1 "$stage/claude/claude" --version
+
+  # Wrapper: hacman owns updates, not Claude's built-in updater.
+  cat > "$stage/claude/bin/claude" <<'SH'
+  #!/bin/sh
+  set -eu
+  base="$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)"
+  export DISABLE_UPDATES=1
+  exec "$base/claude" "$@"
+  SH
+  chmod +x "$stage/claude/bin/claude"
+
+  # Rotate only after the new binary passes verification.
+  if [ -d "$PWD/claude" ]; then
+    mv "$PWD/claude" "$previous"
+  fi
+
+  if mv "$stage/claude" "$PWD/claude"; then
+    rm -rf "$previous"
+  else
+    if [ -d "$previous" ]; then
+      mv "$previous" "$PWD/claude"
+    fi
+    exit 1
+  fi
