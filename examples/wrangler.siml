@@ -1,0 +1,84 @@
+#!/usr/bin/env hacman
+# Keep a private Cloudflare Wrangler current, then forward commands such as
+# `./examples/wrangler.siml deploy` to it.
+# Wrangler is an npm package, so this needs the host's node and npm; the
+# version Wrangler requires is in the `engines` field of its package.json.
+name: wrangler
+# The registry's `latest` manifest names the release tarball, which carries
+# the bare version (e.g. wrangler-4.162.0.tgz). That marker does not depend on
+# how the registry orders the manifest's keys.
+url: https://registry.npmjs.org/wrangler/latest
+check: version
+version-prefix: "tarball":"https://registry.npmjs.org/wrangler/-/wrangler-
+version-suffix: .tgz"
+schedule: daily
+bin-path: wrangler/bin/wrangler
+install: |
+  set -eu
+  echo "installing wrangler $HACMAN_VERSION (was: ${HACMAN_PREVIOUS:-none})"
+
+  # Recover the last good release if a previous replacement was interrupted.
+  previous="$PWD/.wrangler-previous"
+  if [ ! -d "$PWD/wrangler" ] && [ -d "$previous" ]; then
+    mv "$previous" "$PWD/wrangler"
+  fi
+  rm -rf "$previous"
+
+  for tool in node npm; do
+    if ! command -v "$tool" >/dev/null 2>&1; then
+      echo "wrangler: $tool is required but not on PATH" >&2
+      exit 1
+    fi
+  done
+
+  stage="$(mktemp -d "$PWD/.wrangler-update.XXXXXX")"
+  trap 'rm -rf "$stage"' EXIT
+
+  # npm caches and logs below ~/.npm by default, which a sandboxed install may
+  # not write to, so keep its cache in the stage and drop it with the stage.
+  export npm_config_cache="$stage/npm-cache"
+  export npm_config_update_notifier=false
+  export npm_config_fund=false
+  export npm_config_audit=false
+
+  # Install the exact observed release into a private prefix. npm checks every
+  # downloaded tarball against the registry's integrity hash. Dependency
+  # install scripts stay enabled: workerd and esbuild use them to set up the
+  # native binary for this platform.
+  mkdir "$stage/wrangler"
+  npm install --prefix "$stage/wrangler" --omit=dev --no-package-lock \
+    "wrangler@$HACMAN_VERSION"
+
+  # Wrapper: run the package's entry point with the node found on PATH.
+  mkdir "$stage/wrangler/bin"
+  cat > "$stage/wrangler/bin/wrangler" <<'SH'
+  #!/bin/sh
+  set -eu
+  base="$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)"
+  exec node "$base/node_modules/wrangler/bin/wrangler.js" "$@"
+  SH
+  chmod 755 "$stage/wrangler/bin/wrangler"
+
+  # Verify the staged release runs and reports the observed version; this also
+  # fails if the host's node is older than Wrangler supports.
+  reported="$("$stage/wrangler/bin/wrangler" --version)"
+  case "$reported" in
+    *"$HACMAN_VERSION"*) ;;
+    *)
+      echo "wrangler: expected $HACMAN_VERSION, got: $reported" >&2
+      exit 1
+      ;;
+  esac
+
+  # Rotate only after the new release passes verification.
+  if [ -d "$PWD/wrangler" ]; then
+    mv "$PWD/wrangler" "$previous"
+  fi
+  if mv "$stage/wrangler" "$PWD/wrangler"; then
+    rm -rf "$previous"
+  else
+    if [ -d "$previous" ]; then
+      mv "$previous" "$PWD/wrangler"
+    fi
+    exit 1
+  fi
