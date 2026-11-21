@@ -37,7 +37,8 @@ files:
            LEGEND_COLS=3, LEGEND_PAD_X=18, LEGEND_PAD_Y=9,
            LEGEND_GAP_X=8, LEGEND_GAP_Y=7,
            LEGEND_BUTTON_HEIGHT=44, /* Edit this to resize shortcut buttons (pixels). */
-           WHEEL_LINES=3 };
+           WHEEL_LINES=3,
+           GRAB_RETRY_MS=20 /* Poll interval while a keyboard/pointer grab is still missing. */ };
 
     typedef struct { char *label, *path; bool desktop; } Entry;
     typedef struct { xcb_keysym_t sym; char *key, *command, *label; } Shortcut;
@@ -96,6 +97,10 @@ files:
         unsigned dirty_rows; /* bit per visible result row (ROWS <= 8) */
         bool button_hover_dirty;
         int previous_hover_short;
+        /* Active grabs can fail while another client still holds one (e.g.
+           the window manager's passive grab on the launching key binding);
+           they are retried until they succeed. */
+        bool kbd_grabbed, ptr_grabbed;
     } App;
 
     static void fatal(const char *msg) { perror(msg); exit(1); }
@@ -984,7 +989,8 @@ files:
           "    --short F1 thunar --short T thunar --short P pavucontrol\n\n"
           "Unmodified shortcut keys activate only when the typed prompt is empty.\n"
           "Enter re-launches the remembered item (grey prompt) or selection.\n"
-          "Typing replaces the remembered prompt; Escape/Ctrl+C/right-click/focus loss closes.\n"
+          "Typing replaces the remembered prompt; Escape/Ctrl+C/right-click closes.\n"
+          "The popup stays on top and takes the input focus back from other windows.\n"
           "Hover highlights results; left-click launches; wheel scrolls results.\n"
           "Shortcut footer buttons are clickable.\n"
           "Ctrl+J/N (down), Ctrl+K/P (up); PageDown/PageUp: half-page.\n"
@@ -1546,6 +1552,38 @@ files:
         }
     #endif
     }
+    /* Raise the popup, give it the input focus and (re)acquire the keyboard
+       and pointer grabs that are not held yet. Called at startup, whenever
+       another window takes the focus, and periodically while a grab is still
+       missing. Grab replies are awaited so failures can be retried. */
+    static void claim_input(App *a) {
+        uint32_t above=XCB_STACK_MODE_ABOVE;
+        xcb_configure_window(a->conn,a->win,XCB_CONFIG_WINDOW_STACK_MODE,&above);
+        xcb_set_input_focus(a->conn,XCB_INPUT_FOCUS_POINTER_ROOT,a->win,XCB_CURRENT_TIME);
+        xcb_grab_keyboard_cookie_t kc={0};
+        xcb_grab_pointer_cookie_t pc={0};
+        if (!a->kbd_grabbed)
+            kc=xcb_grab_keyboard(a->conn,0,a->win,XCB_CURRENT_TIME,
+                                 XCB_GRAB_MODE_ASYNC,XCB_GRAB_MODE_ASYNC);
+        if (!a->ptr_grabbed)
+            pc=xcb_grab_pointer(a->conn,0,a->win,
+                XCB_EVENT_MASK_BUTTON_PRESS | XCB_EVENT_MASK_POINTER_MOTION |
+                XCB_EVENT_MASK_ENTER_WINDOW | XCB_EVENT_MASK_LEAVE_WINDOW,
+                XCB_GRAB_MODE_ASYNC,XCB_GRAB_MODE_ASYNC,XCB_NONE,XCB_NONE,
+                XCB_CURRENT_TIME);
+        if (!a->kbd_grabbed) {
+            xcb_grab_keyboard_reply_t *r=xcb_grab_keyboard_reply(a->conn,kc,NULL);
+            a->kbd_grabbed=r && r->status==XCB_GRAB_STATUS_SUCCESS;
+            free(r);
+        }
+        if (!a->ptr_grabbed) {
+            xcb_grab_pointer_reply_t *r=xcb_grab_pointer_reply(a->conn,pc,NULL);
+            a->ptr_grabbed=r && r->status==XCB_GRAB_STATUS_SUCCESS;
+            free(r);
+        }
+        xcb_flush(a->conn);
+    }
+
     int main(int argc, char **argv) {
         App a={ .scan_fd=-1, .width=WIDTH, .no_count=true,
                 .hovered_short=-1, .hovered_result=-1,
@@ -1637,14 +1675,7 @@ files:
 
         /* Show an immediately centered popup BEFORE Xft/Fontconfig resolution. */
         xcb_map_window(a.conn,a.win);
-        xcb_set_input_focus(a.conn,XCB_INPUT_FOCUS_POINTER_ROOT,a.win,XCB_CURRENT_TIME);
-        xcb_grab_keyboard(a.conn,0,a.win,XCB_CURRENT_TIME,
-                          XCB_GRAB_MODE_ASYNC,XCB_GRAB_MODE_ASYNC);
-        xcb_grab_pointer(a.conn,0,a.win,
-            XCB_EVENT_MASK_BUTTON_PRESS | XCB_EVENT_MASK_POINTER_MOTION |
-            XCB_EVENT_MASK_ENTER_WINDOW | XCB_EVENT_MASK_LEAVE_WINDOW,
-            XCB_GRAB_MODE_ASYNC,XCB_GRAB_MODE_ASYNC,XCB_NONE,XCB_NONE,XCB_CURRENT_TIME);
-        xcb_flush(a.conn);
+        claim_input(&a);
 
         init_xft(&a);
         paint(&a);
@@ -1675,13 +1706,14 @@ files:
                     if (!((xcb_expose_event_t*)ev)->count) paint(&a);
                 } else if (type==XCB_MAPPING_NOTIFY) keymap_load(&a);
                 else if (type==XCB_FOCUS_OUT) {
-                    /* Some X servers deliver an initial FocusOut even though the
-                       window still owns focus. Check actual current focus. */
+                    /* Never close on focus loss: take focus back instead. The
+                       actual focus is checked because some X servers deliver
+                       a spurious FocusOut while the window still owns it. */
                     xcb_get_input_focus_reply_t *f=xcb_get_input_focus_reply(
                         a.conn,xcb_get_input_focus(a.conn),NULL);
                     bool lost=!f || f->focus!=a.win;
                     free(f);
-                    if (lost) { free(ev); return 0; }
+                    if (lost) claim_input(&a);
                 } else if (type==XCB_MOTION_NOTIFY || type==XCB_ENTER_NOTIFY) {
                     xcb_motion_notify_event_t *m=(xcb_motion_notify_event_t*)ev;
                     set_pointer_hover(&a,m->event_x,m->event_y);
@@ -1713,6 +1745,12 @@ files:
                 free(ev);
             }
             if (xcb_connection_has_error(a.conn)) return 1;
+            /* Keep retrying grabs that failed (see claim_input). */
+            bool grabs_pending=!a.kbd_grabbed || !a.ptr_grabbed;
+            if (grabs_pending) {
+                claim_input(&a);
+                grabs_pending=!a.kbd_grabbed || !a.ptr_grabbed;
+            }
             /* Batch bursts of motion/keypress events into one presentation.
                Input is handled before paint and without a frame-rate timer. */
             present_pending(&a);
@@ -1720,7 +1758,7 @@ files:
             pfds[0]=(struct pollfd){ .fd=xcb_get_file_descriptor(a.conn), .events=POLLIN };
             if (a.scan_fd>=0)
                 pfds[n++]=(struct pollfd){ .fd=a.scan_fd,.events=POLLIN|POLLHUP };
-            int rc=poll(pfds,n,-1);
+            int rc=poll(pfds,n,grabs_pending ? GRAB_RETRY_MS : -1);
             if (rc<0) { if (errno==EINTR) continue; return 1; }
             if (n==2 && pfds[1].revents) on_scan_readable(&a);
         }
