@@ -991,6 +991,7 @@ files:
           "Enter re-launches the remembered item (grey prompt) or selection.\n"
           "Typing replaces the remembered prompt; Escape/Ctrl+C/right-click closes.\n"
           "The popup stays on top and takes the input focus back from other windows.\n"
+          "Only one popup runs per display: starting a new one closes the old one.\n"
           "Hover highlights results; left-click launches; wheel scrolls results.\n"
           "Shortcut footer buttons are clickable.\n"
           "Ctrl+J/N (down), Ctrl+K/P (up); PageDown/PageUp: half-page.\n"
@@ -1673,6 +1674,19 @@ files:
         make_gc(&a,GC_ROW_HOVER,0x49483e);
         make_gc(&a,GC_ROW_HOVER_ACCENT,0xfd971f);
 
+        /* Single instance per display: the newest popup replaces the oldest.
+           Taking ownership of this selection sends the previous owner a
+           SelectionClear, on which it exits. Ownership is taken before the
+           window is mapped, so the old instance quits before the focus
+           fight could start; its grabs are released when it exits and the
+           grab retry in the event loop picks them up. */
+        xcb_intern_atom_reply_t *instance=xcb_intern_atom_reply(a.conn,
+            xcb_intern_atom(a.conn,0,strlen("_PATHPOP_INSTANCE"),"_PATHPOP_INSTANCE"),NULL);
+        if (instance) {
+            xcb_set_selection_owner(a.conn,a.win,instance->atom,XCB_CURRENT_TIME);
+            free(instance);
+        }
+
         /* Show an immediately centered popup BEFORE Xft/Fontconfig resolution. */
         xcb_map_window(a.conn,a.win);
         claim_input(&a);
@@ -1739,7 +1753,9 @@ files:
                             }
                         }
                     }
-                } else if (type==XCB_DESTROY_NOTIFY || type==XCB_UNMAP_NOTIFY) {
+                } else if (type==XCB_DESTROY_NOTIFY || type==XCB_UNMAP_NOTIFY ||
+                           type==XCB_SELECTION_CLEAR) {
+                    /* SelectionClear: a newer pathpop took over (see above). */
                     free(ev); return 0;
                 }
                 free(ev);
