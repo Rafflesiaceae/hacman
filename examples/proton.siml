@@ -1,0 +1,72 @@
+#!/usr/bin/env hacman
+# Keep a private GE-Proton (GloriousEggroll's Proton build, which unlike
+# Valve's Proton is published as a standalone download) current, then forward
+# commands such as `./examples/proton.siml run setup.exe` to its launcher.
+# Outside of Steam the launcher expects two variables from the caller:
+# STEAM_COMPAT_DATA_PATH names an existing directory that will hold the Wine
+# prefix, and STEAM_COMPAT_CLIENT_INSTALL_PATH must be set, though any
+# directory will do:
+#   mkdir -p ~/games/foo
+#   STEAM_COMPAT_DATA_PATH=$HOME/games/foo STEAM_COMPAT_CLIENT_INSTALL_PATH=$HOME/games \
+#     ./examples/proton.siml run setup.exe
+# Read the version off the public releases Atom feed rather than the GitHub
+# API, whose unauthenticated rate limit is easy to exhaust. The feed lists
+# releases newest first, so the first tag link is the current version, e.g.
+# GE-Proton11-14.
+name: proton
+url: https://github.com/GloriousEggroll/proton-ge-custom/releases.atom
+check: version
+version-prefix: https://github.com/GloriousEggroll/proton-ge-custom/releases/tag/
+version-suffix: "
+schedule: daily
+bin-path: proton/proton
+install: |
+  set -eu
+  echo "installing proton $HACMAN_VERSION (was: ${HACMAN_PREVIOUS:-none})"
+
+  # Release archives are named after the kernel's architecture names.
+  case "$(uname -m)" in
+    x86_64|amd64) release_arch=x86_64 ;;
+    aarch64|arm64) release_arch=aarch64 ;;
+    *)
+      echo "proton: unsupported Linux architecture: $(uname -m)" >&2
+      exit 1
+      ;;
+  esac
+
+  dir="$HACMAN_VERSION-$release_arch"
+  archive="$dir.tar.gz"
+  base_url="https://github.com/GloriousEggroll/proton-ge-custom/releases/download/$HACMAN_VERSION"
+
+  # Stage everything apart from the final location, so an interrupted or
+  # failed install never leaves a half-unpacked proton/ behind.
+  stage="$(mktemp -d "$PWD/.proton-update.XXXXXX")"
+  trap 'rm -rf "$stage"' EXIT
+
+  # Every archive comes with a checksum file holding one
+  # `<sha512>  <file>` line.
+  curl -fsSL "$base_url/$dir.sha512sum" -o "$stage/sha512sum"
+  expected="$(awk -v f="$archive" '$2 == f { print $1; exit }' "$stage/sha512sum")"
+  if [ -z "$expected" ]; then
+    echo "proton: no checksum entry for $archive" >&2
+    exit 1
+  fi
+
+  # Verify the archive (several hundred megabytes) before unpacking it.
+  curl -fsSL "$base_url/$archive" -o "$stage/$archive"
+  actual="$(sha512sum "$stage/$archive" | cut -d' ' -f1)"
+  if [ "$actual" != "$expected" ]; then
+    echo "proton: checksum mismatch for $archive" >&2
+    exit 1
+  fi
+  tar -xzf "$stage/$archive" -C "$stage"
+  rm -f "$stage/$archive"
+
+  # The launcher is a Python script that finds Wine, DXVK and the default
+  # prefix relative to itself, so the whole unpacked tree moves into place,
+  # not just the proton script.
+  if [ ! -x "$stage/$dir/proton" ]; then
+    echo "proton: $archive has no executable $dir/proton" >&2
+    exit 1
+  fi
+  mv "$stage/$dir" proton
