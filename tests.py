@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import difflib
+import fcntl
 import os
 from pathlib import Path
 import re
@@ -2300,6 +2301,76 @@ install: |
             record.read_text(encoding="utf-8").split("\n")[2] == "source\t-",
         )
 
+    def lock_tests(self) -> None:
+        """A waiter whose lock file is deleted must lock the current file."""
+        cache = self.temp / "cache-lock"
+        started = self.temp / "lock-started"
+        release = self.temp / "lock-release"
+        project = self.temp / "lock.siml"
+        self.write(
+            project,
+            f"""sandboxed: false
+command: touch "{started}"; while [ ! -e "{release}" ]; do sleep 0.05; done
+schedule: always
+""",
+        )
+        release.touch()
+        self.expect_hacman("the lock project runs", 0, "--cache", cache, project)
+        started.unlink()
+        release.unlink()
+        lock = next(cache.glob("p-*.lock"))
+
+        # A helper that is not hacman's ancestor holds the lock, lets hacman
+        # block on it, then deletes the file while holding it and releases
+        # it, as the cleanup does. (An ancestor holding it would trip the
+        # re-entrancy check instead.)
+        holder = subprocess.Popen(
+            [
+                sys.executable,
+                "-c",
+                "import fcntl, os, sys\n"
+                "fd = os.open(sys.argv[1], os.O_RDWR)\n"
+                "fcntl.lockf(fd, fcntl.LOCK_EX)\n"
+                "print('locked', flush=True)\n"
+                "sys.stdin.readline()\n"
+                "os.unlink(sys.argv[1])\n"
+                "os.close(fd)\n",
+                lock,
+            ],
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            text=True,
+        )
+        assert holder.stdin is not None and holder.stdout is not None
+        holder.stdout.readline()
+        waiter = subprocess.Popen(
+            [self.binary, "--cache", cache, project],
+            env=self.base_env,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+        )
+        time.sleep(0.5)
+        holder.stdin.write("\n")
+        holder.stdin.flush()
+        holder.wait(timeout=10)
+        deadline = time.monotonic() + 10
+        while not started.exists() and time.monotonic() < deadline:
+            time.sleep(0.02)
+        locked_current = False
+        if lock.exists():
+            probe = os.open(lock, os.O_RDWR)
+            try:
+                fcntl.lockf(probe, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except OSError:
+                locked_current = True
+            os.close(probe)
+        release.touch()
+        self.check(
+            "a waiter on a deleted lock file holds the current lock file",
+            started.exists() and locked_current,
+        )
+        self.check("the waiter finishes its setup", waiter.wait(timeout=10) == 0)
+
     def command_tests(self) -> None:
         """Exercise scheduled commands, identities, workdirs, and failures."""
         cache = self.temp / "cache-cmd"
@@ -2847,6 +2918,7 @@ schedule: weekly
             self.signal_tests()
             self.url_pipeline_tests()
             self.slot_tests()
+            self.lock_tests()
             self.command_tests()
             self.shim_tests()
 

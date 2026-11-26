@@ -368,54 +368,77 @@ static int held_by_ancestor(int fd, const struct flock *want, long *holder)
 #endif
 }
 
+/* Whether `fd` still is the file at `path`. The cleanup may unlink a lock
+ * file, but only while holding the lock on it; a process that was waiting on
+ * that inode then wakes up holding a lock nobody else can see. Comparing the
+ * inode after acquiring the lock detects exactly that case. */
+static int lock_is_current(int fd, const char *path)
+{
+    struct stat held, named;
+
+    if (fstat(fd, &held) != 0 || stat(path, &named) != 0) return 0;
+    return held.st_dev == named.st_dev && held.st_ino == named.st_ino;
+}
+
 int hm_cache_lock(const hm_cache *c)
 {
     char         lock_path[HM_PATH_MAX + 6];
     char         dir[HM_PATH_MAX + 1];
     size_t       o;
-    int          fd;
+    int          fd, attempt;
     long         holder = 0;
     struct flock lock;
 
-    /* Lock files are permanent siblings of records. Keeping the inode stable
-     * avoids the unlink/recreate race inherent in transient lock files. */
     o            = append_str(lock_path, 0, sizeof(lock_path), c->path);
     o            = append_str(lock_path, o, sizeof(lock_path), ".lock");
     lock_path[o] = '\0';
 
-    fd = open(lock_path, O_RDWR | O_CREAT | O_CLOEXEC, 0600);
-    if (fd < 0 && errno == ENOENT) {
-        /* Existing projects avoid all mkdir calls; only a fresh cache pays
-         * for creating its directory hierarchy before retrying the open. */
-        cache_parent(c, dir);
-        mkdir_p(dir);
+    /* Each retry needs another deletion of the lock file by the cleanup,
+     * which skips held locks, so the bound only guards against a livelock
+     * with something that keeps deleting files it does not own. */
+    for (attempt = 0; attempt < 64; ++attempt) {
         fd = open(lock_path, O_RDWR | O_CREAT | O_CLOEXEC, 0600);
-    }
-    if (fd < 0) {
-        hm_err("hacman: %s: cannot open update lock: %s\n", lock_path, strerror(errno));
-        return -1;
-    }
+        if (fd < 0 && errno == ENOENT) {
+            /* Existing projects avoid all mkdir calls; only a fresh cache pays
+             * for creating its directory hierarchy before retrying the open. */
+            cache_parent(c, dir);
+            mkdir_p(dir);
+            fd = open(lock_path, O_RDWR | O_CREAT | O_CLOEXEC, 0600);
+        }
+        if (fd < 0) {
+            hm_err("hacman: %s: cannot open update lock: %s\n", lock_path, strerror(errno));
+            return -1;
+        }
 
-    memset(&lock, 0, sizeof(lock));
-    lock.l_type   = F_WRLCK;
-    lock.l_whence = SEEK_SET;
-    /* The uncontended case takes the lock without probing anything. Only a
-     * busy lock pays for the ancestry check before waiting for its holder. */
-    if (fcntl(fd, F_SETLK, &lock) == 0) return fd;
-    if ((errno == EACCES || errno == EAGAIN) && held_by_ancestor(fd, &lock, &holder)) {
-        hm_err("hacman: %s: update lock is held by parent process %d, whose setup "
-               "re-entered this project; refusing to wait for it\n",
-               lock_path, holder);
+        memset(&lock, 0, sizeof(lock));
+        lock.l_type   = F_WRLCK;
+        lock.l_whence = SEEK_SET;
+        /* The uncontended case takes the lock without probing anything. Only
+         * a busy lock pays for the ancestry check before waiting for its
+         * holder. */
+        if (fcntl(fd, F_SETLK, &lock) != 0) {
+            if ((errno == EACCES || errno == EAGAIN) && held_by_ancestor(fd, &lock, &holder)) {
+                hm_err("hacman: %s: update lock is held by parent process %d, whose setup "
+                       "re-entered this project; refusing to wait for it\n",
+                       lock_path, holder);
+                close(fd);
+                return -1;
+            }
+            while (fcntl(fd, F_SETLKW, &lock) != 0) {
+                if (errno == EINTR) continue;
+                hm_err("hacman: %s: cannot acquire update lock: %s\n", lock_path,
+                       strerror(errno));
+                close(fd);
+                return -1;
+            }
+        }
+        if (lock_is_current(fd, lock_path)) return fd;
+        /* The cleanup removed the file while this process waited: the lock
+         * just acquired guards nothing. Start over on the current file. */
         close(fd);
-        return -1;
     }
-    while (fcntl(fd, F_SETLKW, &lock) != 0) {
-        if (errno == EINTR) continue;
-        hm_err("hacman: %s: cannot acquire update lock: %s\n", lock_path, strerror(errno));
-        close(fd);
-        return -1;
-    }
-    return fd;
+    hm_err("hacman: %s: update lock keeps disappearing\n", lock_path);
+    return -1;
 }
 
 void hm_cache_unlock(int lock_fd)
