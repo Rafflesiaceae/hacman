@@ -1,0 +1,60 @@
+#!/usr/bin/env hacman
+# Keep a private Nushell current, then forward commands such as
+# `./examples/nu.siml -c 'ls | sort-by size'` to it.
+# Read the version off the public releases Atom feed rather than the GitHub
+# API, whose unauthenticated rate limit is easy to exhaust. The feed lists
+# releases newest first, so the first tag link is the current version.
+# Nushell tags carry no leading v, so the tag is used as-is in asset names.
+name: nu
+url: https://github.com/nushell/nushell/releases.atom
+check: version
+version-prefix: https://github.com/nushell/nushell/releases/tag/
+version-suffix: "
+schedule: daily
+bin-path: nu
+install: |
+  set -eu
+  echo "installing nu $HACMAN_VERSION (was: ${HACMAN_PREVIOUS:-none})"
+
+  # Release archives use Rust target triples; the statically linked musl
+  # builds run on any Linux distribution.
+  case "$(uname -m)" in
+    x86_64|amd64) release_arch=x86_64 ;;
+    aarch64|arm64) release_arch=aarch64 ;;
+    *)
+      echo "nu: unsupported Linux architecture: $(uname -m)" >&2
+      exit 1
+      ;;
+  esac
+
+  release_dir="nu-${HACMAN_VERSION}-${release_arch}-unknown-linux-musl"
+  archive="$release_dir.tar.gz"
+  base_url="https://github.com/nushell/nushell/releases/download/$HACMAN_VERSION"
+  tmp="$(mktemp -d)"
+  trap 'rm -rf "$tmp"' EXIT
+
+  curl -fsSL "$base_url/$archive" -o "$tmp/$archive"
+
+  # Every release publishes a SHA256SUMS list with one `<sha256>  <file>`
+  # line per asset. It comes from the same host as the archive, so this
+  # catches a truncated or corrupted download rather than a compromised
+  # server.
+  curl -fsSL "$base_url/SHA256SUMS" -o "$tmp/SHA256SUMS"
+  expected="$(awk -v f="$archive" '$2 == f { print $1; exit }' "$tmp/SHA256SUMS")"
+  if [ -z "$expected" ]; then
+    echo "nu: no checksum entry for $archive" >&2
+    exit 1
+  fi
+  actual="$(sha256sum "$tmp/$archive" | cut -d' ' -f1)"
+  if [ "$actual" != "$expected" ]; then
+    echo "nu: checksum mismatch for $archive" >&2
+    exit 1
+  fi
+
+  # The archive also bundles the optional nu_plugin_* binaries; only the
+  # shell itself is needed.
+  tar -xzf "$tmp/$archive" -C "$tmp" "$release_dir/nu"
+  # Make sure the binary runs before it replaces the cached executable.
+  "$tmp/$release_dir/nu" --version >/dev/null
+  install -m755 "$tmp/$release_dir/nu" nu.next
+  mv nu.next nu
