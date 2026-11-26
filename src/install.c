@@ -261,7 +261,7 @@ static int mkdir_p(const char *path)
 
 /* Removes one tree bottom-up. lstat() ensures a symlink below the cache is
  * unlinked as an entry rather than followed into an unrelated directory. */
-static int remove_tree(const char *path)
+int hm_remove_tree(const char *path)
 {
     struct stat st;
 
@@ -311,7 +311,7 @@ static int remove_tree(const char *path)
             memcpy(child, path, path_len);
             child[path_len] = '/';
             memcpy(child + path_len + 1, entry->d_name, name_len + 1);
-            rc = remove_tree(child);
+            rc = hm_remove_tree(child);
             free(child);
             if (rc != 0) {
                 closedir(dir);
@@ -344,11 +344,6 @@ static int remove_tree(const char *path)
         return -1;
     }
     return 0;
-}
-
-int hm_workdir_reset(const char *workdir)
-{
-    return remove_tree(workdir);
 }
 
 int hm_workdir_ensure(const char *workdir)

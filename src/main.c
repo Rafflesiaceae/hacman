@@ -88,6 +88,7 @@ static const char usage_text[] =
     "  HACMAN              options prepended before command-line options\n"
     "  HACMAN_CACHE        cache directory overridden by --cache\n"
     "  HACMAN_DEBUG=0|1    report decisions and stream shell-traced setup live\n"
+    "  HACMAN_GC=0|1       0 disables the background cache cleanup\n"
     "  HACMAN_KEEP_TEMP=1  keep generated install and response files\n"
     "\n"
     "environment exported to setup code:\n"
@@ -313,6 +314,14 @@ static int parse_args(int argc, char **argv, hm_opts *o)
             hm_err("hacman: HACMAN_DEBUG must be 0 or 1\n");
             return -1;
         }
+    }
+
+    /* Validated here so that a typo cannot silently leave the background
+     * cleanup on or off; hm_gc_enabled() then only distinguishes "0". */
+    env = startup->gc;
+    if (env != NULL && env[0] != '\0' && strcmp(env, "0") != 0 && strcmp(env, "1") != 0) {
+        hm_err("hacman: HACMAN_GC must be 0 or 1\n");
+        return -1;
     }
 
     env = startup->options;
@@ -555,7 +564,7 @@ static int run_command_project(const hm_project *p, hm_opts *o, long now, const 
          * outputs from different inputs or an interrupted run, so it starts
          * over empty. A merely due run keeps it: the command itself decides
          * what to refresh, e.g. an updater reusing its downloaded state. */
-        if (!cache.known && hm_workdir_reset(cache.workdir) != 0) return HM_EXIT_FAILED;
+        if (!cache.known && hm_workdir_discard(cache.workdir) != 0) return HM_EXIT_FAILED;
         if (p->file_count > 0 && hm_materialize_files(p, cache.workdir) != 0) {
             return HM_EXIT_FAILED;
         }
@@ -780,7 +789,7 @@ int main(int argc, char **argv)
          * matching record, or a missing executable. Leftovers from earlier
          * or interrupted installs must not pile up, so every install starts
          * in an empty work directory. */
-        if (hm_workdir_reset(cache.workdir) != 0) {
+        if (hm_workdir_discard(cache.workdir) != 0) {
             return finish_locked(p, &o, lock_fd, HM_EXIT_FAILED);
         }
         if (hm_install(p, old_mark, res.mark, &res, cache.workdir, cache_dir, o.trace) != 0) {

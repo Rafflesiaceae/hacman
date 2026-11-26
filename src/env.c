@@ -20,7 +20,7 @@ const hm_env *hm_env_get(void)
         const char *name = *entry;
 
         /* Most environment variables can be rejected with one byte. Share
-         * the HACMAN prefix check before distinguishing the three settings. */
+         * the HACMAN prefix check before distinguishing its settings. */
         if (name[0] != 'H') continue;
         if (strncmp(name, "HACMAN", 6) == 0) {
             const char *suffix = name + 6;
@@ -33,6 +33,10 @@ const hm_env *hm_env_get(void)
                 values.debug = suffix + 7;
             } else if (strncmp(suffix, "_CACHE=", 7) == 0 && values.cache == NULL) {
                 values.cache = suffix + 7;
+            } else if (strncmp(suffix, "_NAME=", 6) == 0 && values.name == NULL) {
+                values.name = suffix + 6;
+            } else if (strncmp(suffix, "_GC=", 4) == 0 && values.gc == NULL) {
+                values.gc = suffix + 4;
             }
         } else if (strncmp(name, "HOME=", 5) == 0 && values.home == NULL) {
             values.home = name + 5;

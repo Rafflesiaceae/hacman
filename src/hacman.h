@@ -124,12 +124,26 @@ typedef struct {
     const char *debug;   /* HACMAN_DEBUG */
     const char *cache;   /* HACMAN_CACHE */
     const char *home;    /* HOME, for default paths and {{HOME}} */
+    const char *name;    /* HACMAN_NAME, set while hacman runs a setup */
+    const char *gc;      /* HACMAN_GC */
 } hm_env;
 
 /* Lazily snapshots these startup values in one allocation-free environment
  * scan. Values are borrowed, NULL when absent, and retained for the process.
  * Arbitrary {{VAR}} expansion continues to use getenv for other variables. */
 const hm_env *hm_env_get(void);
+
+/* --- gc.c --------------------------------------------------------------- */
+
+/* Nonzero unless HACMAN_GC=0 disables the background cleanup. */
+int hm_gc_enabled(void);
+
+/* Empties a slot's work directory `workdir` (<cache>/<key>.work) so setup
+ * after an invalidated record starts empty. The directory is renamed to
+ * <key>.trash-<random> at once and removed by a detached background worker;
+ * with HACMAN_GC=0, or if renaming is impossible, it is removed in place. A
+ * missing directory is already empty. Returns 0 on success, -1 on error. */
+int hm_workdir_discard(const char *workdir);
 
 /* --- util.c ------------------------------------------------------------- */
 
@@ -291,10 +305,10 @@ int hm_command_run(const hm_project *p, const char *workdir, const char *cache_d
 /* Creates a cache work directory without changing or clearing its contents. */
 int hm_workdir_ensure(const char *workdir);
 
-/* Removes a project's cache work directory without following symlinks, so
- * setup after an invalidated record starts empty. A missing directory is
- * already clean. */
-int hm_workdir_reset(const char *workdir);
+/* Removes `path` and everything below it without following symlinks, making
+ * read-only directories writable on the way. A missing path is already
+ * removed. Errors are reported on stderr; returns 0 or -1. */
+int hm_remove_tree(const char *path);
 
 /* Writes every embedded file below `workdir`, creating directories as needed.
  * Existing files are replaced atomically. */

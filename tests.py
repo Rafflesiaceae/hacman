@@ -32,6 +32,9 @@ class Suite:
         self.base_env = os.environ.copy()
         self.base_env.pop("HACMAN", None)
         self.base_env.pop("HACMAN_DEBUG", None)
+        # Background cleanup workers outlive the run that spawned them; keep
+        # them out of every test except the ones that exercise them.
+        self.base_env["HACMAN_GC"] = "0"
         self.failures = 0
         self.assertions = 0
         self.output = ""
@@ -293,6 +296,7 @@ class Suite:
         for variable in (
             "HACMAN_CACHE",
             "HACMAN_DEBUG",
+            "HACMAN_GC",
             "HACMAN_KEEP_TEMP",
             "HACMAN_NAME",
             "HACMAN_WORKDIR",
@@ -2371,6 +2375,164 @@ schedule: always
         )
         self.check("the waiter finishes its setup", waiter.wait(timeout=10) == 0)
 
+    def gc_worker_pids(self) -> list[int]:
+        """Return hacman processes still running from the tested binary."""
+        pids = []
+        for entry in Path("/proc").iterdir():
+            if not entry.name.isdigit():
+                continue
+            try:
+                if os.readlink(entry / "exe") == str(self.binary.resolve()):
+                    pids.append(int(entry.name))
+            except OSError:
+                continue
+        return pids
+
+    def wait_for(self, condition, timeout: float = 10) -> bool:
+        """Poll `condition` until it holds or `timeout` seconds pass."""
+        deadline = time.monotonic() + timeout
+        while time.monotonic() < deadline:
+            if condition():
+                return True
+            time.sleep(0.02)
+        return bool(condition())
+
+    def trash_tests(self) -> None:
+        """An invalidated work directory is emptied at once, removed later."""
+        cache = self.temp / "cache-trash"
+        project = self.temp / "trash.siml"
+        # A read-only directory below the work directory, as Go creates them,
+        # must not stop the removal.
+        content = (
+            "sandboxed: false\n"
+            "command: mkdir -p ro && echo x >ro/f && chmod 555 ro\n"
+            "schedule: always\n"
+        )
+        self.write(project, content)
+        gc_env = self.command_env({"HACMAN_GC": "1"})
+        self.expect_hacman("the trash project sets up", 0, "--cache", cache, project)
+
+        def trash() -> list[Path]:
+            return sorted(cache.glob("p-*.trash-*"))
+
+        # Each edit changes the identity, so the next run discards the work
+        # directory before it sets up again.
+        self.write(project, content + "# 1\n")
+        self.expect_hacman(
+            "an invalidated project sets up again",
+            0,
+            "--cache",
+            cache,
+            project,
+            env=gc_env,
+        )
+        self.check(
+            "the background worker removes the discarded work directory",
+            self.wait_for(lambda: not trash()),
+            repr(trash()),
+        )
+        log = cache / "gc.log"
+        self.check(
+            "the worker logs what it removed",
+            log.exists() and "(trash)" in log.read_text(encoding="utf-8"),
+        )
+        self.check(
+            "the new work directory has the fresh setup",
+            len(list(cache.glob("p-*.work/ro/f"))) == 1,
+        )
+
+        log.unlink()
+        self.write(project, content + "# 2\n")
+        self.expect_hacman(
+            "HACMAN_GC=0 still sets up an invalidated project",
+            0,
+            "--cache",
+            cache,
+            project,
+        )
+        self.check(
+            "HACMAN_GC=0 removes the discarded work directory in the foreground",
+            not trash() and not log.exists(),
+            repr(trash()),
+        )
+
+        # Hold gc.lock from a helper so the worker blocks: hacman, and a
+        # caller reading its output through a pipe, must finish anyway.
+        holder = subprocess.Popen(
+            [
+                sys.executable,
+                "-c",
+                "import fcntl, os, sys\n"
+                "fd = os.open(sys.argv[1], os.O_RDWR | os.O_CREAT, 0o600)\n"
+                "fcntl.lockf(fd, fcntl.LOCK_EX)\n"
+                "print('locked', flush=True)\n"
+                "sys.stdin.readline()\n",
+                cache / "gc.lock",
+            ],
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            text=True,
+        )
+        assert holder.stdin is not None and holder.stdout is not None
+        holder.stdout.readline()
+        self.write(project, content + "# 3\n")
+        before = set(self.gc_worker_pids())
+        started = time.monotonic()
+        result = self.run(
+            [
+                "bash",
+                "-c",
+                '"$0" --cache "$1" "$2"; wait',
+                self.binary,
+                cache,
+                project,
+            ],
+            env=gc_env,
+        )
+        self.check(
+            "a blocked worker does not hold up the caller's pipe or wait",
+            result.returncode == 0 and time.monotonic() - started < 5,
+            result.stdout,
+        )
+        self.check("the trash waits for the busy worker", len(trash()) == 1)
+        workers = [p for p in self.gc_worker_pids() if p not in before]
+        details = []
+        for pid in workers:
+            proc = Path(f"/proc/{pid}")
+            try:
+                # Fields after the command name: [3] session, [16] nice.
+                fields = (proc / "stat").read_text().rsplit(")", 1)[1].split()
+                fds = [os.readlink(fd) for fd in (proc / "fd").iterdir()]
+            except OSError:
+                continue
+            details.append((fields[3], fields[16], fds))
+        self.check(
+            "the worker runs detached in its own session at nice 19",
+            len(details) == 1
+            and int(details[0][0]) != os.getsid(0)
+            and details[0][1] == "19"
+            and not any(fd.startswith("pipe:") for fd in details[0][2]),
+            repr(details),
+        )
+        holder.stdin.write("\n")
+        holder.stdin.flush()
+        holder.wait(timeout=10)
+        self.check(
+            "the worker removes the trash once the lock is free",
+            self.wait_for(lambda: not trash()),
+            repr(trash()),
+        )
+
+        self.expect_hacman(
+            "an invalid HACMAN_GC value is rejected",
+            1,
+            "--help",
+            env=self.command_env({"HACMAN_GC": "yes"}),
+        )
+        self.contains(
+            "the HACMAN_GC value error is explained", "HACMAN_GC must be 0 or 1"
+        )
+
     def command_tests(self) -> None:
         """Exercise scheduled commands, identities, workdirs, and failures."""
         cache = self.temp / "cache-cmd"
@@ -2919,6 +3081,7 @@ schedule: weekly
             self.url_pipeline_tests()
             self.slot_tests()
             self.lock_tests()
+            self.trash_tests()
             self.command_tests()
             self.shim_tests()
 

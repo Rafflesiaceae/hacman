@@ -95,6 +95,7 @@ hacman_sources = files(
   'src/identity.c',
   'src/check.c',
   'src/install.c',
+  'src/gc.c',
   'src/unpack.c',
   'src/sandbox.c',
   'src/version.c',
