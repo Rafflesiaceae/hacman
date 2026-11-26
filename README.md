@@ -87,9 +87,12 @@ Rules the fast path follows, and that changes to it must keep:
 - **No stdio on the fast path.** Output goes through a small `write(2)`-based
   formatter in `src/util.c`.
 - **One environment scan.** `src/env.c` collects `HACMAN`, `HACMAN_DEBUG`,
-  `HACMAN_CACHE`, and `HOME` together. Argument parsing, cache defaults, and
-  `{{HOME}}` expansion reuse those borrowed values; other template variables
-  still use ordinary environment lookup.
+  `HACMAN_CACHE`, `HACMAN_GC`, `HACMAN_NAME`, and `HOME` together. Argument
+  parsing, cache defaults, and `{{HOME}}` expansion reuse those borrowed values;
+  other template variables still use ordinary environment lookup.
+- **Cleanup costs one `stat()`.** Whether the daily
+  [cache cleanup](#cleanup) is due is the mtime of one file. Once a day that
+  forks a detached background process; the cleanup never runs in the launch.
 - **Nothing eager.** Nothing happens at all unless the schedule says the
   project is due: no request, no command, no fork. Nothing is written unless
   the work that followed actually succeeded. A quiet cached handoff uses
@@ -262,6 +265,7 @@ actually due.
 ```
 usage: hacman [OPTIONS] FILE [ARGS...]
        hacman --unpack FILE TARGET
+       hacman --gc [--dry-run]
 
   -c, --check-only    check only, never install or run (exit 10 if due)
   -n, --dry-run       report what would happen, change nothing
@@ -269,6 +273,7 @@ usage: hacman [OPTIONS] FILE [ARGS...]
   -a, --adopt         record the current state without installing or running
   -p, --plan          print what FILE resolves to, as SIML, and exit
       --unpack        extract embedded files and scripts into TARGET
+      --gc            remove unreachable cache slots now (see also HACMAN_GC)
       --cache DIR     cache directory (default: ~/.cache/hacman)
   -t, --timeout SECS  per-request timeout (default: 15)
   -v, --verbose       report an unchanged or skipped project too
@@ -280,6 +285,7 @@ environment read by hacman:
   HACMAN              options prepended before command-line options
   HACMAN_CACHE        cache directory overridden by --cache
   HACMAN_DEBUG=0|1    report decisions and stream shell-traced setup live
+  HACMAN_GC=0|1       0 disables the background cache cleanup
   HACMAN_KEEP_TEMP=1  keep generated install and response files
 
 environment exported to setup code:
@@ -595,6 +601,7 @@ schedule: 12h
 check-when: 43200 seconds after the last run
 cache-identity: siml:fb69132bdb7443ab hacman:f2d8969
 cache-file: /home/you/.cache/hacman/p-c6cdf236f31c2010
+cleanup: removed 7 days after /home/you/hacman/examples/nixcfg-pull.siml disappears
 ```
 
 The plan is itself SIML, and its `install:` block is exactly what the installer
@@ -779,7 +786,62 @@ One file per record rather than one shared table means the fast path reads
 exactly the bytes it needs, and several hacman runs started in parallel — one
 per project file — cannot lose each other's updates. Records are written
 atomically (write + `rename`), and only after the work succeeded, so an
-interrupted or failed run leaves nothing behind.
+interrupted or failed run leaves no record behind.
+
+#### Cleanup
+
+Slots never pile up through edits or upgrades, but a project file that is
+moved or deleted, or a removed checkout or worktree, leaves its slot behind
+for good, and nothing on the launch path would ever notice. hacman therefore
+cleans up after itself, without a timer, a daemon or anything to configure:
+
+- **Discarding is instant.** When a setup has to start over, its work
+  directory is renamed to `<key>.trash-<random>` and the new setup starts at
+  once. A background process deletes the trash, however large.
+- **A daily pass.** At most once a day, a run starts a pass over the whole
+  cache in the background. Whether one is due is the mtime of `gc.stamp`, so
+  every launch pays a single `stat()`.
+
+The pass removes:
+
+| entry | when |
+|---|---|
+| `p-…` slot | its project file has been missing for 7 days |
+| `c-…` slot (stdin, pipes) | unused for 30 days; every cache hit counts as a use |
+| `url-…`, `cmd-…` slot | always: slots of hacman versions before path-keyed slots |
+| `.work` or `.lock` without a record | always: a failed first setup or an interrupted removal |
+| `<key>.tmp.<pid>` | older than an hour: an interrupted record write |
+| `<key>.trash-…` | always |
+
+It is strict about anything it does not fully understand: a record in an
+unknown format, a `source` line that does not hash to the slot's name, or a
+project file that cannot be checked for another reason than not existing (no
+permission, an unmounted file system) keeps its slot. Only names hacman creates
+are considered, symlinks are removed as entries and never followed, and a slot
+whose lock is held is in use and kept for the next pass. A slot is removed
+under its lock, record first and lock file last, so a pass killed at any point
+leaves a state the next pass completes.
+
+The background process is fully detached: it is not a child of the program
+hacman execs, runs in its own session at the lowest CPU and I/O priority, and
+holds no descriptor of the launch, so a caller waiting for a shim or reading its
+output through a pipe never waits for the cleanup. `--plan`, `--check-only`,
+`--dry-run` and nested runs inside a setup never start a pass.
+
+Its files live beside the slots:
+
+| file | purpose |
+|---|---|
+| `gc.stamp` | its mtime is when the last pass started |
+| `gc.state` | since when each missing project file has been missing |
+| `gc.log` | what the last pass, and the trash removals since, removed or kept and why |
+| `gc.lock` | serializes cleanup processes |
+
+`hacman --gc` runs a pass in the foreground and prints what it removes and
+keeps; `hacman --gc --dry-run` only prints what it would remove and writes
+nothing. `HACMAN_GC=0` disables the background work: discarded work
+directories are then deleted in the foreground, no pass ever starts on its own,
+and `hacman --gc` still works on demand.
 
 ### SIML gotchas
 
@@ -818,6 +880,7 @@ src/selfhash.h            the self-digest slot shared with tools/stamp.c
 src/cache.c               cache records: key, load, atomic save
 src/check.c               HTTP via curl + the three check schemes
 src/install.c             slow path: embedded files, install scripts, commands, exec
+src/gc.c                  cache cleanup: trash removal and the daily background pass
 src/unpack.c              extract embedded files and shell scripts into a directory
 src/sandbox.c             Landlock filesystem confinement for setup code
 src/util.c                write(2)-based output, string and file helpers
