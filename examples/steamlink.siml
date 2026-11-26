@@ -1,0 +1,58 @@
+#!/usr/bin/env hacman
+# Keep a private Steam Link Flatpak current, then forward commands such as
+# `./examples/steamlink.siml` or `./examples/steamlink.siml --fullscreen`
+# to it. Needs flatpak(1) on the host.
+# Valve's plain Linux tarball (repo.steampowered.com/steamlink/) cannot run
+# on the host's libraries: the client links against Valve's own patched Qt
+# 6.9, which adds virtual methods such as QWidget::controllerEvent and so
+# changes the class layout, making any stock Qt binary-incompatible. The
+# Flathub package builds that patched Qt and is the supported way to run
+# Steam Link on a Linux desktop, so this file wraps it.
+# Everything lives in a separate Flatpak installation inside the project's
+# work directory (FLATPAK_USER_DIR), which keeps the updater inside the
+# hacman sandbox and leaves the user's own Flatpak installations alone. The
+# price is a private copy of the freedesktop runtime and GL drivers, about
+# 1 GB. Steam Link's settings live in ~/.var/app/com.valvesoftware.SteamLink
+# regardless, so they survive the work directory being rebuilt.
+# The work directory persists across scheduled runs, so the daily update only
+# pulls Flatpak's deltas.
+name: steamlink
+command: sh ./update.sh && chmod 755 run
+schedule: daily
+bin-path: run
+files:
+  update.sh: |
+    set -eu
+    if ! command -v flatpak >/dev/null 2>&1; then
+      echo "steamlink: flatpak is not installed" >&2
+      exit 1
+    fi
+
+    # Point every flatpak call at the private installation, and keep
+    # flatpak's own cache files inside the work directory as well.
+    FLATPAK_USER_DIR="$PWD/flatpak"
+    XDG_CACHE_HOME="$PWD/cache"
+    export FLATPAK_USER_DIR XDG_CACHE_HOME
+    app=com.valvesoftware.SteamLink
+
+    flatpak --user remote-add --if-not-exists flathub \
+      https://dl.flathub.org/repo/flathub.flatpakrepo
+    if ! flatpak --user info "$app" >/dev/null 2>&1; then
+      flatpak --user install --noninteractive flathub "$app"
+    fi
+
+    # Update everything in the installation, not just the app: this also
+    # moves the runtime forward and fetches the GL driver extension that
+    # matches the host's current driver.
+    flatpak --user update --noninteractive
+
+    # The installation holds nothing but Steam Link and its dependencies,
+    # so runtimes an update left behind can always go.
+    flatpak --user uninstall --unused --noninteractive
+  run: |
+    #!/bin/sh
+    # Start Steam Link from the private installation beside this script.
+    here="$(dirname "$(readlink -f "$0")")"
+    FLATPAK_USER_DIR="$here/flatpak"
+    export FLATPAK_USER_DIR
+    exec flatpak run --user com.valvesoftware.SteamLink "$@"
