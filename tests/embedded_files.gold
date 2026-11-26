@@ -20,3 +20,4 @@ workdir-policy: stable per input path, cleared when inputs change
 check-when: inputs change, cached executable is missing, or with --force
 cache-identity: siml:<hash> hacman:<version>
 cache-file: /home/hacman-test/.cache/hacman/p-<source-path-hash>
+cleanup: removed 7 days after <root>/tests/embedded_files.siml disappears

@@ -195,9 +195,9 @@ class Suite:
             argument = path
         return self.hacman("--plan", argument, env=env)
 
-    @staticmethod
-    def normalize_plan(output: str) -> str:
+    def normalize_plan(self, output: str) -> str:
         """Replace cache identifiers that depend on the file bytes, path or version."""
+        output = output.replace(str(self.root), "<root>")
         output = re.sub(r"\bp-[0-9a-f]{16}", "p-<source-path-hash>", output)
         output = re.sub(r"\bc-[0-9a-f]{16}", "c-<identity-hash>", output)
         output = re.sub(
@@ -2411,6 +2411,9 @@ schedule: always
         self.write(project, content)
         gc_env = self.command_env({"HACMAN_GC": "1"})
         self.expect_hacman("the trash project sets up", 0, "--cache", cache, project)
+        # A fresh stamp keeps the daily full pass, which starts gc.log afresh,
+        # out of these runs.
+        (cache / "gc.stamp").touch()
 
         def trash() -> list[Path]:
             return sorted(cache.glob("p-*.trash-*"))
@@ -2531,6 +2534,311 @@ schedule: always
         )
         self.contains(
             "the HACMAN_GC value error is explained", "HACMAN_GC must be 0 or 1"
+        )
+
+    def gc_slot(self, cache: Path, name: str, content: str = "") -> tuple[Path, str]:
+        """Set up a command project and return its file and slot key."""
+        project = self.temp / "gc-projects" / f"{name}.siml"
+        self.write(
+            project,
+            content or "sandboxed: false\ncommand: echo x >out\nschedule: 6h\n",
+        )
+        result = self.hacman("--cache", cache, project)
+        assert result.returncode == 0, result.stdout
+        for record in cache.glob("p-*"):
+            if "." in record.name:
+                continue
+            if f"source\t{project.resolve()}\n" in record.read_text(encoding="utf-8"):
+                return project, record.name
+        raise AssertionError(f"no slot for {project}")
+
+    @staticmethod
+    def slot_entries(cache: Path, key: str) -> list[str]:
+        """Return every entry that belongs to slot `key`."""
+        return sorted(
+            p.name
+            for p in cache.iterdir()
+            if p.name == key or p.name.startswith(key + ".")
+        )
+
+    @staticmethod
+    def age_missing(cache: Path, key: str, days: float) -> None:
+        """Pretend slot `key`'s source has been missing for `days` days."""
+        since = int(time.time() - days * 86400)
+        (cache / "gc.state").write_text(
+            f"#hacman-gc-state 1\n{key}\t{since}\n", encoding="utf-8"
+        )
+
+    def gc(self, cache: Path, *args: str, env: dict[str, str] | None = None):
+        """Run a foreground cleanup pass."""
+        return self.hacman("--gc", "--cache", cache, *args, env=env)
+
+    def gc_tests(self) -> None:
+        """Exercise the full cleanup pass, its trigger, and its safety rules."""
+        hexkey = "0123456789abcdef"
+
+        # Slots of older hacman versions go; nothing hacman did not create is
+        # ever touched.
+        cache = self.temp / "gc-legacy"
+        cache.mkdir()
+        (cache / f"url-{hexkey}").write_text("#hacman-cache 1 x\n")
+        (cache / f"cmd-{hexkey}.work" / "ro").mkdir(parents=True)
+        (cache / f"cmd-{hexkey}.work" / "ro" / "f").write_text("x")
+        (cache / f"cmd-{hexkey}.work" / "ro").chmod(0o555)
+        (cache / f"cmd-{hexkey}.lock").touch()
+        unrelated = ["notes.txt", "p-xyz", f"p-{hexkey}.bak", f"p-{hexkey[:-1]}"]
+        for name in unrelated:
+            (cache / name).write_text("mine")
+        self.check("--gc runs", self.gc(cache).returncode == 0, self.output)
+        self.check(
+            "--gc removes slots of older hacman versions",
+            not list(cache.glob("url-*")) and not list(cache.glob("cmd-*")),
+            repr(sorted(p.name for p in cache.iterdir())),
+        )
+        self.check(
+            "--gc leaves entries it did not create alone",
+            all((cache / name).exists() for name in unrelated),
+        )
+        self.contains("--gc reports its removals", f"removed cmd-{hexkey}")
+
+        # A missing source is kept for a grace period that gc.state carries
+        # from pass to pass.
+        cache = self.temp / "gc-missing"
+        project, key = self.gc_slot(cache, "missing")
+        _, kept_key = self.gc_slot(cache, "present")
+        project.unlink()
+        self.gc(cache)
+        state = (cache / "gc.state").read_text(encoding="utf-8")
+        self.check(
+            "a freshly missing source keeps its slot",
+            self.slot_entries(cache, key) == [key, key + ".lock", key + ".work"],
+        )
+        self.contains("the pass reports the missing source", f"kept {key}: source")
+        self.check(
+            "gc.state remembers when the source went missing",
+            key in state and kept_key not in state,
+            state,
+        )
+        self.gc(cache)
+        self.check(
+            "the missing-since time survives the next pass",
+            (cache / "gc.state").read_text(encoding="utf-8") == state,
+        )
+        project.write_text("sandboxed: false\ncommand: echo x >out\nschedule: 6h\n")
+        self.gc(cache)
+        self.check(
+            "a source that reappears is forgotten by gc.state",
+            key not in (cache / "gc.state").read_text(encoding="utf-8"),
+        )
+        project.unlink()
+        self.age_missing(cache, key, 6.9)
+        self.gc(cache)
+        self.check(
+            "a source missing for 6.9 days keeps its slot", (cache / key).exists()
+        )
+        self.age_missing(cache, key, 7.1)
+        self.gc(cache)
+        self.check(
+            "a source missing for over 7 days loses its slot",
+            self.slot_entries(cache, key) == [],
+            repr(self.slot_entries(cache, key)),
+        )
+        self.check("a present source keeps its slot", (cache / kept_key).exists())
+
+        # Unreadable is not missing.
+        if os.geteuid() != 0:
+            cache = self.temp / "gc-unreadable"
+            project, key = self.gc_slot(cache, "hidden/project")
+            self.age_missing(cache, key, 30)
+            project.parent.chmod(0)
+            try:
+                self.gc(cache)
+            finally:
+                project.parent.chmod(0o755)
+            self.check(
+                "a source that cannot be checked keeps its slot",
+                (cache / key).exists() and f"kept {key}: cannot check" in self.output,
+                self.output,
+            )
+
+        # Content-addressed slots expire when unused; a cache hit is a use.
+        cache = self.temp / "gc-stdin"
+        stdin_project = "sandboxed: false\ncommand: echo x >out\nschedule: 6h\n"
+        self.expect_hacman(
+            "a stdin project sets up", 0, "--cache", cache, "-", stdin=stdin_project
+        )
+        record = next(p for p in cache.glob("c-*") if "." not in p.name)
+        old = time.time() - 29 * 86400
+        os.utime(record, (old, old))
+        self.gc(cache)
+        self.check("a c- slot used 29 days ago is kept", record.exists())
+        self.expect_hacman(
+            "a stdin project hits", 0, "--cache", cache, "-", stdin=stdin_project
+        )
+        self.check(
+            "a cache hit marks the c- slot as used",
+            record.stat().st_mtime > time.time() - 60,
+        )
+        old = time.time() - 31 * 86400
+        os.utime(record, (old, old))
+        self.gc(cache)
+        self.check(
+            "a c- slot unused for 31 days is removed",
+            self.slot_entries(cache, record.name) == [],
+            repr(sorted(p.name for p in cache.iterdir())),
+        )
+
+        # A slot whose lock is held is in use and kept.
+        cache = self.temp / "gc-held"
+        project, key = self.gc_slot(cache, "held")
+        project.unlink()
+        self.age_missing(cache, key, 8)
+        holder = subprocess.Popen(
+            [
+                sys.executable,
+                "-c",
+                "import fcntl, os, sys\n"
+                "fd = os.open(sys.argv[1], os.O_RDWR)\n"
+                "fcntl.lockf(fd, fcntl.LOCK_EX)\n"
+                "print('locked', flush=True)\n"
+                "sys.stdin.readline()\n",
+                cache / f"{key}.lock",
+            ],
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            text=True,
+        )
+        assert holder.stdin is not None and holder.stdout is not None
+        holder.stdout.readline()
+        self.gc(cache)
+        holder.stdin.write("\n")
+        holder.stdin.flush()
+        holder.wait(timeout=10)
+        self.check(
+            "a slot whose lock is held is kept",
+            (cache / key).exists() and f"kept {key}: in use" in self.output,
+            self.output,
+        )
+        self.gc(cache)
+        self.check("the slot goes once its lock is free", not (cache / key).exists())
+
+        # Killing the pass at any point leaves a state the next pass finishes.
+        for step in range(1, 6):
+            cache = self.temp / f"gc-kill-{step}"
+            project, key = self.gc_slot(cache, f"kill-{step}")
+            project.unlink()
+            self.age_missing(cache, key, 8)
+            killed = self.gc(
+                cache, env=self.command_env({"HACMAN_GC_TEST_KILL_AFTER": str(step)})
+            )
+            self.gc(cache)
+            self.check(
+                f"a pass killed at point {step} converges on the next pass",
+                killed.returncode == -signal.SIGKILL
+                and self.slot_entries(cache, key) == [],
+                f"{killed.returncode} {self.slot_entries(cache, key)}",
+            )
+
+        # Symlinks are removed as entries, never followed.
+        cache = self.temp / "gc-symlinks"
+        cache.mkdir()
+        outside = self.temp / "gc-outside"
+        outside.mkdir()
+        (outside / "keep").write_text("x")
+        (cache / f"p-{hexkey}.work").symlink_to(outside)
+        (cache / f"p-{'1' * 16}").symlink_to(outside / "keep")
+        self.gc(cache)
+        self.check(
+            "symlinked work directories and records are unlinked",
+            not list(cache.glob("p-*")),
+            repr(sorted(p.name for p in cache.iterdir())),
+        )
+        self.check("symlink targets are kept", (outside / "keep").exists())
+
+        # --dry-run reports exactly what the real pass removes and changes
+        # nothing.
+        cache = self.temp / "gc-dry"
+        project, gone = self.gc_slot(cache, "dry-gone")
+        project.unlink()
+        self.age_missing(cache, gone, 8)
+        self.gc_slot(cache, "dry-kept")
+        (cache / f"url-{hexkey}").write_text("#hacman-cache 1 x\n")
+        (cache / f"p-{hexkey}.trash-{hexkey}").mkdir()
+        old_tmp = cache / f"p-{hexkey}.tmp.123"
+        new_tmp = cache / f"p-{hexkey}.tmp.456"
+        old_tmp.touch()
+        new_tmp.touch()
+        old = time.time() - 7200
+        os.utime(old_tmp, (old, old))
+
+        def listing() -> list[tuple[str, float]]:
+            return sorted((p.name, p.lstat().st_mtime) for p in cache.iterdir())
+
+        before = listing()
+        dry = self.gc(cache, "--dry-run")
+        would = set(re.findall(r"^would remove (\S+)", dry.stdout, re.MULTILINE))
+        self.check("a dry run changes nothing", listing() == before, repr(listing()))
+        real = self.gc(cache)
+        removed = set(re.findall(r"^removed (\S+)", real.stdout, re.MULTILINE))
+        self.check(
+            "a dry run reports what the real pass removes",
+            would == removed
+            and removed
+            == {gone, f"url-{hexkey}", f"p-{hexkey}.trash-{hexkey}", old_tmp.name},
+            f"{sorted(would)}\n{sorted(removed)}",
+        )
+        self.check("a recent temporary file is kept", new_tmp.exists())
+
+        self.expect_hacman(
+            "--gc takes no FILE", 1, "--gc", "--cache", cache, self.temp / "x.siml"
+        )
+        self.expect_hacman(
+            "HACMAN cannot contain --gc",
+            1,
+            "--help",
+            env=self.command_env({"HACMAN": "--gc"}),
+        )
+
+        # The trigger: a normal run starts a pass when gc.stamp is due;
+        # inspection modes, nested runs and HACMAN_GC=0 never do.
+        cache = self.temp / "gc-trigger"
+        project, key = self.gc_slot(cache, "trigger")
+        stamp = cache / "gc.stamp"
+        gc_env = self.command_env({"HACMAN_GC": "1"})
+        quiet = [
+            ("--plan", gc_env),
+            ("--check-only", gc_env),
+            ("--dry-run", gc_env),
+            ("-v", self.command_env({"HACMAN_GC": "1", "HACMAN_NAME": "outer"})),
+            ("-v", self.base_env),
+        ]
+        for option, env in quiet:
+            self.hacman("--cache", cache, option, project, env=env)
+        time.sleep(0.3)
+        self.check(
+            "inspection modes, nested runs and HACMAN_GC=0 start no pass",
+            not stamp.exists(),
+        )
+        self.hacman("--cache", cache, project, env=gc_env)
+        self.check(
+            "a normal run starts a pass when none ran yet",
+            self.wait_for(
+                lambda: (cache / "gc.log").exists()
+                and "full pass" in (cache / "gc.log").read_text(encoding="utf-8")
+            ),
+        )
+        self.wait_for(lambda: stamp.exists())
+        (cache / "gc.log").unlink()
+        self.hacman("--cache", cache, project, env=gc_env)
+        time.sleep(0.3)
+        self.check("a fresh stamp starts no pass", not (cache / "gc.log").exists())
+        old = time.time() - 25 * 3600
+        os.utime(stamp, (old, old))
+        self.hacman("--cache", cache, project, env=gc_env)
+        self.check(
+            "a day-old stamp starts the next pass",
+            self.wait_for(lambda: (cache / "gc.log").exists())
+            and self.wait_for(lambda: stamp.stat().st_mtime > time.time() - 60),
         )
 
     def command_tests(self) -> None:
@@ -3082,6 +3390,7 @@ schedule: weekly
             self.slot_tests()
             self.lock_tests()
             self.trash_tests()
+            self.gc_tests()
             self.command_tests()
             self.shim_tests()
 

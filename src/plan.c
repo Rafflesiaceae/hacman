@@ -165,6 +165,12 @@ void hm_plan_print(const hm_project *p, const hm_cache *c)
      * identities match. */
     hm_out("cache-identity: %s\n", c->identity);
     hm_out("cache-file: %s\n", c->path);
+    /* When the background cleanup considers the slot unreachable. */
+    if (c->content_addressed) {
+        hm_out("cleanup: removed 30 days after its last use\n");
+    } else {
+        hm_out("cleanup: removed 7 days after %s disappears\n", c->source);
+    }
 
     if (p->bin_path[0] != '\0') {
         /* A mapped bin-path reports which name selected the program. */

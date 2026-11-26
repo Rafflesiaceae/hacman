@@ -10,6 +10,7 @@ schedule: 1h
 check-when: 3600 seconds after the last run
 cache-identity: siml:<hash> hacman:<version>
 cache-file: /home/hacman-test/.cache/hacman/p-<source-path-hash>
+cleanup: removed 7 days after <root>/tests/version_open_ended.siml disappears
 install-shell: /bin/sh -e <script>
 install-env: [HACMAN_NAME,HACMAN_URL,HACMAN_CHECK,HACMAN_VERSION,HACMAN_PREVIOUS,HACMAN_RESPONSE]
 install: |

@@ -145,6 +145,16 @@ int hm_gc_enabled(void);
  * missing directory is already empty. Returns 0 on success, -1 on error. */
 int hm_workdir_discard(const char *workdir);
 
+/* Starts the daily full cleanup pass of cache directory `dir` in a detached
+ * worker if <dir>/gc.stamp says it is due. Costs one stat() otherwise. Does
+ * nothing with HACMAN_GC=0 or in a nested run. */
+void hm_gc_maybe(const char *dir);
+
+/* Runs a full cleanup pass of `dir` in the foreground (hacman --gc),
+ * reporting on stdout and in <dir>/gc.log. `dry_run` only reports what
+ * would be removed and writes nothing. Returns 0, or -1 on error. */
+int hm_gc_run(const char *dir, int dry_run);
+
 /* --- util.c ------------------------------------------------------------- */
 
 /* Minimal formatter used instead of <stdio.h> on the fast path.

@@ -9,3 +9,4 @@ schedule: never
 check-when: only with --force
 cache-identity: siml:<hash> hacman:<version>
 cache-file: /home/hacman-test/.cache/hacman/p-<source-path-hash>
+cleanup: removed 7 days after <root>/tests/shebang.siml disappears

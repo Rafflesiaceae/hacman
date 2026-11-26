@@ -20,8 +20,10 @@
 #include "hacman.h"
 
 #include <errno.h>
+#include <fcntl.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/stat.h>
 #include <time.h>
 #include <unistd.h>
 
@@ -41,6 +43,8 @@ static char       env_options_buf[HM_ENV_OPTIONS_MAX + 1];
 static char      *env_options_argv[HM_ENV_ARG_MAX];
 static hm_project project;
 static hm_cache   cache;
+/* The cache directory once resolved, for the cleanup trigger in finish(). */
+static const char *gc_dir;
 
 typedef struct {
     const char *file;
@@ -52,6 +56,7 @@ typedef struct {
     int         adopt;
     int         plan;
     int         unpack;
+    int         gc;
     int         verbose;
     int         trace;
     int         timeout;
@@ -60,6 +65,7 @@ typedef struct {
 static const char usage_text[] =
     "usage: hacman [OPTIONS] FILE [ARGS...]\n"
     "       hacman --unpack FILE TARGET\n"
+    "       hacman --gc [--dry-run]\n"
     "\n"
     "Checks the URL described by a SIML project file and runs its install script\n"
     "when that URL changed, or - for a file that describes a command instead -\n"
@@ -77,6 +83,7 @@ static const char usage_text[] =
     "  -a, --adopt         record the current state without installing or running\n"
     "  -p, --plan          print what FILE resolves to, as SIML, and exit\n"
     "      --unpack        extract embedded files and scripts into TARGET\n"
+    "      --gc            remove unreachable cache slots now (see also HACMAN_GC)\n"
     "      --cache DIR     cache directory (default: ~/.cache/hacman)\n"
     "  -t, --timeout SECS  per-request timeout (default: 15)\n"
     "  -v, --verbose       report an unchanged or skipped project too\n"
@@ -253,6 +260,13 @@ static int parse_arg_list(int argc, char **argv, int first, int env_only, hm_opt
             o->plan = 1;
         } else if (strcmp(a, "--unpack") == 0) {
             o->unpack = 1;
+        } else if (strcmp(a, "--gc") == 0) {
+            /* In HACMAN it would turn every launch into a usage error. */
+            if (env_only) {
+                hm_err("hacman: HACMAN cannot contain --gc\n");
+                return -1;
+            }
+            o->gc = 1;
         } else if (opt_is(a, "-v", "--verbose")) {
             o->verbose = 1;
         } else if (opt_is(a, "-x", "--trace")) {
@@ -404,11 +418,34 @@ static void exec_program(const hm_project *p, const hm_opts *o)
     o->prog_argv[0] = (char *)o->file;
 }
 
+/* Starts the daily cleanup if it is due, at most once per run. Inspection
+ * modes promise to change nothing and leave it alone. */
+static void maybe_gc(const hm_opts *o)
+{
+    static int checked;
+
+    if (checked || gc_dir == NULL) return;
+    checked = 1;
+    if (o->plan || o->check_only || o->dry_run) return;
+    hm_gc_maybe(gc_dir);
+}
+
+/* A content-addressed slot has no project file whose disappearance would
+ * tell the cleanup it is unreachable; it expires when unused instead. Every
+ * cache hit moves the record's mtime to mark the use. Path-keyed slots pay
+ * nothing here. */
+static void note_use(const hm_cache *c, const hm_opts *o)
+{
+    if (!c->content_addressed || !c->known || o->check_only || o->dry_run) return;
+    (void)utimensat(AT_FDCWD, c->path, NULL, AT_SYMLINK_NOFOLLOW);
+}
+
 /* Only a completed setup can hand over the program, and inspection modes
  * report instead of executing. Flush hacman's output before either outcome. */
 static int finish(const hm_project *p, const hm_opts *o, int rc)
 {
     hm_out_flush();
+    maybe_gc(o);
 
     if (rc != HM_EXIT_OK || p->bin_path[0] == '\0') return rc;
     if (o->plan || o->check_only || o->dry_run || o->adopt) return rc;
@@ -580,6 +617,27 @@ static int run_command_project(const hm_project *p, hm_opts *o, long now, const 
     return (hm_cache_save(&cache) != 0) ? HM_EXIT_FAILED : HM_EXIT_OK;
 }
 
+/* hacman --gc [--dry-run]: a cleanup pass in the foreground. */
+static int run_gc(const hm_opts *o)
+{
+    const char *dir;
+
+    if (o->file != NULL) {
+        hm_err("hacman: --gc takes no FILE\n%s", usage_text);
+        return HM_EXIT_USAGE;
+    }
+    if (o->plan || o->check_only || o->adopt || o->force || o->unpack) {
+        hm_err("hacman: --gc combines only with --dry-run and --cache\n");
+        return HM_EXIT_USAGE;
+    }
+    dir = hm_cache_dir(o->cache_dir);
+    if (dir == NULL) {
+        hm_err("hacman: HOME is not set; use --cache or HACMAN_CACHE\n");
+        return HM_EXIT_USAGE;
+    }
+    return hm_gc_run(dir, o->dry_run) == 0 ? HM_EXIT_OK : HM_EXIT_FAILED;
+}
+
 int main(int argc, char **argv)
 {
     hm_opts           o;
@@ -596,6 +654,8 @@ int main(int argc, char **argv)
 
     rc = parse_args(argc, argv, &o);
     if (rc != 0) return (rc > 0) ? HM_EXIT_OK : HM_EXIT_USAGE;
+
+    if (o.gc) return run_gc(&o);
 
     if (o.file == NULL) {
         hm_err("hacman: no project file given (use '-' to read standard input)\n%s", usage_text);
@@ -687,6 +747,7 @@ int main(int argc, char **argv)
     }
     hm_identity_build(config_buf, (size_t)len, identity, sizeof(identity));
     hm_cache_init(&cache, cache_dir, source_path, identity);
+    gc_dir = cache_dir;
     release_source_path(source_path);
     if (resolve_cached_bin(&project, &cache, o.file) != 0) {
         return HM_EXIT_USAGE;
@@ -711,10 +772,12 @@ int main(int argc, char **argv)
      * accurate, and the locked slow path always rechecks before doing work. */
     exec_check = p->bin_cached && !o.verbose && !o.check_only && !o.dry_run && !o.adopt;
     if (!is_due(p, &cache, now, &o, &wait, !exec_check)) {
+        note_use(&cache, &o);
         if (exec_check) {
             int exec_error;
 
             hm_out_flush();
+            maybe_gc(&o);
             exec_program(p, &o);
             exec_error = errno;
             /* Repair precisely the cases that the previous access probe would
@@ -744,6 +807,7 @@ int main(int argc, char **argv)
         now  = (long)time(NULL);
         wait = 0;
         if (!is_due(p, &cache, now, &o, &wait, 1)) {
+            note_use(&cache, &o);
             report_skip(p, &o, wait);
             return finish_locked(p, &o, lock_fd, HM_EXIT_OK);
         }
