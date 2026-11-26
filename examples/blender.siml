@@ -1,0 +1,65 @@
+#!/usr/bin/env hacman
+# Keep a private Blender current, then forward commands such as
+# `./examples/blender.siml --version` or `./examples/blender.siml scene.blend`
+# to it.
+name: blender
+# Blender's own sources do not name the current release first: the
+# download.blender.org index lists its BlenderX.Y/ series oldest first,
+# www.blender.org/download/ refuses non-browser clients, and the GitHub tag
+# feed interleaves LTS patch releases (e.g. v4.5.17 after v5.3.0) by date.
+# endoflife.date lists one entry per release series, newest series first,
+# and each entry's "latest" field is that series' newest patch release, so
+# the first "latest" is the current stable version (e.g. 5.3.0). Only that
+# choice comes from there: the archive and its checksum are fetched from
+# download.blender.org.
+url: https://endoflife.date/api/blender.json
+check: version
+version-prefix: "latest":"
+version-suffix: "
+schedule: daily
+bin-path: blender/blender
+install: |
+  set -eu
+  echo "installing blender $HACMAN_VERSION (was: ${HACMAN_PREVIOUS:-none})"
+
+  # Blender publishes Linux builds for x86-64 only.
+  case "$(uname -m)" in
+    x86_64|amd64) release_arch=x64 ;;
+    *)
+      echo "blender: unsupported Linux architecture: $(uname -m)" >&2
+      exit 1
+      ;;
+  esac
+
+  # Releases live in one directory per series, e.g. 5.3.0 in Blender5.3/.
+  series="${HACMAN_VERSION%.*}"
+  base_url="https://download.blender.org/release/Blender$series"
+  dir="blender-$HACMAN_VERSION-linux-$release_arch"
+  archive="$dir.tar.xz"
+
+  # Stage everything apart from the final location, so an interrupted or
+  # failed install never leaves a half-unpacked blender/ behind.
+  stage="$(mktemp -d "$PWD/.blender-update.XXXXXX")"
+  trap 'rm -rf "$stage"' EXIT
+
+  # Every release publishes a checksum list with one `<sha256>  <file>` line
+  # per platform archive.
+  curl -fsSL "$base_url/blender-$HACMAN_VERSION.sha256" -o "$stage/sha256"
+  expected="$(awk -v f="$archive" '$2 == f { print $1; exit }' "$stage/sha256")"
+  if [ -z "$expected" ]; then
+    echo "blender: no checksum entry for $archive" >&2
+    exit 1
+  fi
+
+  # Verify the archive before unpacking it.
+  curl -fsSL "$base_url/$archive" -o "$stage/$archive"
+  actual="$(sha256sum "$stage/$archive" | cut -d' ' -f1)"
+  if [ "$actual" != "$expected" ]; then
+    echo "blender: checksum mismatch for $archive" >&2
+    exit 1
+  fi
+  tar -xJf "$stage/$archive" -C "$stage"
+  # The binary only finds its bundled Python and data files relative to
+  # itself, so the whole unpacked tree moves into place, not just blender.
+  "$stage/$dir/blender" --version >/dev/null
+  mv "$stage/$dir" blender
