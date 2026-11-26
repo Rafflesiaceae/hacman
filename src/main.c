@@ -445,9 +445,12 @@ static int resolve_cached_bin(hm_project *p, const hm_cache *c, const char *file
 /* Linux exposes the already-resolved path of an open file in procfs. This
  * replaces realpath's per-component symlink probes and allocation with one
  * readlink. Keep realpath as the fallback when procfs is unavailable or the
- * descriptor names something other than a live filesystem path. */
-static char *resolve_source_path(int fd, const char *file)
+ * file was unlinked. A descriptor that is no file system object at all, such
+ * as the pipe behind `/dev/fd/N` from process substitution, has no path to
+ * resolve: then NULL is returned and *pathless is set. */
+static char *resolve_source_path(int fd, const char *file, int *pathless)
 {
+    *pathless = 0;
 #ifdef __linux__
     static const char prefix[]  = "/proc/self/fd/";
     static const char deleted[] = " (deleted)";
@@ -475,6 +478,10 @@ static char *resolve_source_path(int fd, const char *file)
                    sizeof(deleted) - 1) != 0) {
             return canonical_source_path;
         }
+    } else if (len > 0 && (size_t)len < sizeof(canonical_source_path)) {
+        /* "pipe:[123]", "socket:[456]", "anon_inode:..." */
+        *pathless = 1;
+        return NULL;
     }
 #else
     (void)fd;
@@ -500,10 +507,10 @@ static int confirm_default_bin(const hm_project *p, const char *file, int fd, in
     const char *own      = known;
     char       *resolved = NULL;
     hm_str      invoked  = hm_bin_name_of(file);
-    int         same;
+    int         same, pathless;
 
     if (canonical) return 0;
-    if (own == NULL) own = resolved = resolve_source_path(fd, file);
+    if (own == NULL) own = resolved = resolve_source_path(fd, file, &pathless);
     if (own == NULL) {
         hm_err("hacman: %s: cannot resolve input path\n", file);
         return -1;
@@ -575,7 +582,7 @@ int main(int argc, char **argv)
     char              old_mark[HM_MARK_MAX + 1];
     long              len, now, wait = 0;
     int               rc, changed, missing_bin, source_fd, source_canonical, exec_check;
-    int               is_stdin;
+    int               is_stdin, pathless = 0;
     int               lock_fd = -1;
 
     rc = parse_args(argc, argv, &o);
@@ -628,26 +635,28 @@ int main(int argc, char **argv)
         return HM_EXIT_USAGE;
     }
 
-    /* A canonical input path gives an embedded project one workspace across
-     * content changes. The open descriptor makes relative and symlinked
+    /* A canonical input path gives every project one slot across content
+     * changes and hacman upgrades, so neither leaves an orphaned work
+     * directory behind. The open descriptor makes relative and symlinked
      * spellings of the same input agree without walking the path again.
-     * Standard input has no path and retains the content-addressed fallback. */
-    if (project.file_count > 0 && strcmp(o.file, "-") != 0) {
+     * Standard input and pipes have no path and fall back to a
+     * content-addressed slot. */
+    if (!is_stdin) {
         if (source_canonical) {
             /* openat2 already checked every component of this absolute path.
              * Its bounded spelling can be used directly as the cache key. */
             strcpy(canonical_source_path, o.file);
             source_path = canonical_source_path;
         } else {
-            source_path = resolve_source_path(source_fd, o.file);
+            source_path = resolve_source_path(source_fd, o.file, &pathless);
         }
         close(source_fd);
         source_fd = -1;
-        if (source_path == NULL) {
+        if (source_path == NULL && !pathless) {
             hm_err("hacman: %s: cannot resolve input path\n", o.file);
             return HM_EXIT_USAGE;
         }
-        if (strlen(source_path) > HM_PATH_MAX) {
+        if (source_path != NULL && strlen(source_path) > HM_PATH_MAX) {
             hm_err("hacman: %s: canonical input path is too long\n", o.file);
             release_source_path(source_path);
             return HM_EXIT_USAGE;
@@ -668,7 +677,7 @@ int main(int argc, char **argv)
         return HM_EXIT_USAGE;
     }
     hm_identity_build(config_buf, (size_t)len, identity, sizeof(identity));
-    hm_cache_init(&cache, p, cache_dir, source_path, identity);
+    hm_cache_init(&cache, cache_dir, source_path, identity);
     release_source_path(source_path);
     if (resolve_cached_bin(&project, &cache, o.file) != 0) {
         return HM_EXIT_USAGE;

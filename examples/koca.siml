@@ -1,5 +1,5 @@
 #!/usr/bin/env hacman
-# Keep Koca in this project's cmd-*.work directory, checking GitHub for a new
+# Keep Koca in this project's p-*.work directory, checking GitHub for a new
 # release no more often than the configurable schedule below.
 name: koca
 command: sh update-koca.sh

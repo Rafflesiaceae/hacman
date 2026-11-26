@@ -160,9 +160,9 @@ void hm_plan_print(const hm_project *p, const hm_cache *c)
         }
     }
 
-    /* Which record decides "already done", and what it stands for. Embedded
-     * inputs deliberately keep separate path-addressed records even when their
-     * content identities match. */
+    /* Which record decides "already done", and what it stands for. Project
+     * files keep separate path-addressed records even when their content
+     * identities match. */
     hm_out("cache-identity: %s\n", c->identity);
     hm_out("cache-file: %s\n", c->path);
 

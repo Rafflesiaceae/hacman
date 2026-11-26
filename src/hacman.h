@@ -221,29 +221,31 @@ const char *hm_version(void);
  * started in parallel - one per project file - cannot lose each other's
  * updates.
  *
- * URL and ordinary command records are addressed by their identity. An
- * embedded command instead uses its input file path as a stable address while
- * its identity is stored in the record. */
+ * A project read from a file is addressed by the file's canonical path, so
+ * edits and upgrades reuse its slot; the identity stored in the record decides
+ * whether the slot's contents still count. Input without a path is addressed
+ * by its identity instead. */
 typedef struct hm_cache_s {
     char key[HM_KEY_MAX + 1];           /* file name within the cache dir  */
-    char identity[HM_IDENTITY_MAX + 1]; /* what that name stands for       */
+    char identity[HM_IDENTITY_MAX + 1]; /* what the record must stand for  */
+    char source[HM_PATH_MAX + 1];       /* canonical project file, or "-"  */
     char path[HM_PATH_MAX + 1];         /* dir + "/" + key                 */
     char workdir[HM_PATH_MAX + 1];      /* project's cache sandbox directory */
     char mark[HM_MARK_MAX + 1];         /* last observed etag/hash/version */
     long last_check;                    /* epoch seconds, 0 = never        */
     long last_change;                   /* epoch seconds, 0 = never        */
     int  known;                         /* a record for this identity existed */
+    int  content_addressed;             /* c- slot: input had no stable path */
 } hm_cache;
 
 /* An explicit override, ${HACMAN_CACHE}, or $HOME/.cache/hacman. Returns NULL
  * when no override is provided and HOME is unavailable. */
 const char *hm_cache_dir(const char *override);
 
-/* Derives key and file path from `identity` (hm_identity_build). `source_path`
- * is the canonical input filename for an embedded project, or NULL for
- * standard input. Touches no files. */
-void hm_cache_init(hm_cache *c, const hm_project *p, const char *dir, const char *source_path,
-                   const char *identity);
+/* Derives key and file paths. `source_path` is the canonical project file
+ * path, or NULL for input without a stable path (standard input, a pipe), whose
+ * slot is then named after `identity` (hm_identity_build). Touches no files. */
+void hm_cache_init(hm_cache *c, const char *dir, const char *source_path, const char *identity);
 
 /* Reads the record, if any. Returns 0 on success (also when absent, with
  * known == 0), -1 on an unreadable file. */

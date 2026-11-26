@@ -1,11 +1,11 @@
 name: embedded
 sandboxed: true
-sandbox-write-dir: /home/hacman-test/.cache/hacman/cmd-<source-path-hash>.work
+sandbox-write-dir: /home/hacman-test/.cache/hacman/p-<source-path-hash>.work
 command: test -f main.c && test "$(cat message.txt)" = "built before the command" && test "$PWD" = "$HACMAN_WORKDIR" && echo embedded-ready
-workdir: /home/hacman-test/.cache/hacman/cmd-<source-path-hash>.work
+workdir: /home/hacman-test/.cache/hacman/p-<source-path-hash>.work
 run: /bin/sh -c <command>, in workdir
 record-when: the command exits 0
-files-dir: /home/hacman-test/.cache/hacman/cmd-<source-path-hash>.work
+files-dir: /home/hacman-test/.cache/hacman/p-<source-path-hash>.work
 files-written: before command execution
 files:
   main.c: |
@@ -19,4 +19,4 @@ cache-policy: input path, command, and embedded-file contents
 workdir-policy: stable per input path, cleared when inputs change
 check-when: inputs change, cached executable is missing, or with --force
 cache-identity: siml:<hash> hacman:<version>
-cache-file: /home/hacman-test/.cache/hacman/cmd-<source-path-hash>
+cache-file: /home/hacman-test/.cache/hacman/p-<source-path-hash>

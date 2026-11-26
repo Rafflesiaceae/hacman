@@ -194,9 +194,8 @@ class Suite:
     @staticmethod
     def normalize_plan(output: str) -> str:
         """Replace cache identifiers that depend on the file bytes, path or version."""
-        if "files-dir: " in output:
-            output = re.sub(r"cmd-[0-9a-f]{16}", "cmd-<source-path-hash>", output)
-        output = re.sub(r"(cmd|url)-[0-9a-f]{16}", r"\1-<identity-hash>", output)
+        output = re.sub(r"\bp-[0-9a-f]{16}", "p-<source-path-hash>", output)
+        output = re.sub(r"\bc-[0-9a-f]{16}", "c-<identity-hash>", output)
         output = re.sub(
             r"^cache-identity: siml:[0-9a-f]{16} hacman:\S+$",
             "cache-identity: siml:<hash> hacman:<version>",
@@ -685,7 +684,7 @@ raise OSError(ctypes.get_errno(), 'execve failed')
             # changes no field (a comment) invalidates setup.
             self.check(
                 f"{kind} identity is a digest of the file plus the version",
-                re.fullmatch(r"#hacman-cache 1 siml:[0-9a-f]{16} hacman:\S+", identity)
+                re.fullmatch(r"#hacman-cache 2 siml:[0-9a-f]{16} hacman:\S+", identity)
                 is not None,
                 identity,
             )
@@ -1238,7 +1237,7 @@ files:
         # final line, which requires continuing after the first short read.
         record = next(
             path
-            for path in cached_dir.glob("cmd-*")
+            for path in cached_dir.glob("p-*")
             if path.is_file() and not path.name.endswith(".lock")
         )
         saved_record = record.read_bytes()
@@ -2226,6 +2225,81 @@ install: |
         if kept:
             kept.unlink(missing_ok=True)
 
+    def slot_tests(self) -> None:
+        """Name every slot after its project file, never after its contents."""
+        cache = self.temp / "cache-slots"
+        payload = self.temp / "slot-payload"
+        self.write(payload, "v1\n")
+        project = self.temp / "slot-url.siml"
+        content = (
+            f"url: {payload.as_uri()}\ncheck: hash\nschedule: always\ninstall: :\n"
+        )
+        self.write(project, content)
+        self.expect_hacman("a url project sets up", 0, "--cache", cache, project)
+        records = [
+            p for p in cache.iterdir() if re.fullmatch(r"p-[0-9a-f]{16}", p.name)
+        ]
+        self.check(
+            "a project file gets one p- record", len(records) == 1, repr(records)
+        )
+        lines = records[0].read_text(encoding="utf-8").split("\n")
+        self.check(
+            "the record names its canonical source file",
+            lines[0].startswith("#hacman-cache 2 ")
+            and lines[2] == f"source\t{project.resolve()}",
+            repr(lines),
+        )
+
+        # An edit changes the identity but not the name: the same slot is
+        # invalidated and reused instead of a second one being created.
+        self.write(project, content + "# edited\n")
+        self.expect_hacman(
+            "an edited project sets up again", 0, "--cache", cache, project
+        )
+        self.check(
+            "an edit reuses the slot",
+            sorted(p.name for p in cache.iterdir() if not p.name.startswith("gc."))
+            == sorted(records[0].name + s for s in ("", ".lock", ".work")),
+            repr(sorted(p.name for p in cache.iterdir())),
+        )
+
+        # A byte-identical copy at another path is a separate project.
+        copy = self.temp / "slot-url-copy.siml"
+        copy.write_bytes(project.read_bytes())
+        self.expect_hacman("a copy sets up on its own", 0, "--cache", cache, copy)
+        self.check(
+            "a byte-identical copy gets its own slot",
+            len(list(cache.glob("p-*.work"))) == 2,
+        )
+
+        # A pipe has no path, so its slot is named after its contents.
+        pipe_cache = self.temp / "cache-slots-pipe"
+        result = self.run(
+            [
+                "bash",
+                "-c",
+                f'"$0" --cache "$1" <(cat "$2")',
+                self.binary,
+                pipe_cache,
+                project,
+            ]
+        )
+        self.check(
+            "a project read from a pipe gets a content-addressed slot",
+            result.returncode == 0
+            and [p.name[:2] for p in pipe_cache.glob("*.work")] == ["c-"],
+            result.stdout,
+        )
+        record = next(
+            p
+            for p in pipe_cache.iterdir()
+            if p.name.startswith("c-") and "." not in p.name
+        )
+        self.check(
+            "a content-addressed record has no source path",
+            record.read_text(encoding="utf-8").split("\n")[2] == "source\t-",
+        )
+
     def command_tests(self) -> None:
         """Exercise scheduled commands, identities, workdirs, and failures."""
         cache = self.temp / "cache-cmd"
@@ -2252,7 +2326,7 @@ schedule: 6h
             "command project runs", 0, "--cache", cache, "-v", first, env=env
         )
         self.contains("verbose announces the run", "run      first-file")
-        workdirs = list(cache.glob("cmd-*.work"))
+        workdirs = list(cache.glob("p-*.work"))
         self.check(
             "the command ran in its cache work directory",
             self.line_count(marker) == 1
@@ -2290,7 +2364,7 @@ schedule: 6h
             "\n".join(map(str, records)),
         )
         second_workdirs = [
-            path for path in cache.glob("cmd-*.work") if path not in workdirs
+            path for path in cache.glob("p-*.work") if path not in workdirs
         ]
 
         self.expect_hacman(
@@ -2325,7 +2399,7 @@ schedule: 6h
         )
         other_workdirs = [
             path
-            for path in cache.glob("cmd-*.work")
+            for path in cache.glob("p-*.work")
             if path not in workdirs + second_workdirs
         ]
         marker_lines = marker.read_text(encoding="utf-8").splitlines()
@@ -2445,7 +2519,7 @@ schedule: always
             "an unsandboxed command still runs in its cache work directory",
             ran_in != fake_home
             and ran_in.parent == cache
-            and ran_in.name.startswith("cmd-")
+            and ran_in.name.startswith("p-")
             and ran_in.name.endswith(".work"),
         )
 
@@ -2674,7 +2748,7 @@ schedule: weekly
         calls("a listed name", [multi / "foo", "1"], "foo:1\n")
         calls("another listed name", [multi / "bar", "2"], "bar:2\n")
         self.check("both names share one setup", self.line_count(setup_log) == 1)
-        records = sorted(p.name for p in cache.glob("cmd-*") if p.suffix == "")
+        records = sorted(p.name for p in cache.glob("p-*") if p.suffix == "")
         self.check("both names share one record", len(records) == 1, repr(records))
         calls("a .siml suffix", [multi / "bar.siml", "s"], "bar:s\n")
         calls("the file itself", [impl, "d"], "foo:d\n")
@@ -2716,24 +2790,28 @@ schedule: weekly
             stdin=impl.read_text(encoding="utf-8"),
         )
         self.check("standard input selected foo", self.output == "foo:i\n", self.output)
-        self.check("no selection reran the setup", self.line_count(setup_log) == 1)
+        # Standard input has no path, so it gets a content-addressed slot of
+        # its own and sets up once there; the named files kept theirs.
+        self.check(
+            "standard input sets up in its own slot", self.line_count(setup_log) == 2
+        )
 
         self.expect("an unlisted name is rejected", 1, [multi / "baz"], env=env)
         self.contains("the allowed names are listed", "'baz' is not one of")
         self.contains("the list names every entry", "foo, bar, qux")
-        self.check("the rejected name ran no setup", self.line_count(setup_log) == 1)
+        self.check("the rejected name ran no setup", self.line_count(setup_log) == 2)
 
         # Removing the work directory must still be repaired automatically.
-        for workdir in cache.glob("cmd-*.work"):
+        for workdir in cache.glob("p-*.work"):
             shutil.rmtree(workdir)
         calls("a removed work directory", [multi / "foo", "w"], "foo:w\n")
-        self.check("the removal reran the setup", self.line_count(setup_log) == 2)
+        self.check("the removal reran the setup", self.line_count(setup_log) == 3)
 
         self.expect("a listed but missing program", 127, [multi / "qux"], env=env)
         self.expect("it stays missing", 127, [multi / "qux"], env=env)
         self.check(
             "a listed but missing program reruns the setup each time",
-            self.line_count(setup_log) == 4,
+            self.line_count(setup_log) == 5,
         )
 
     def execute(self) -> int:
@@ -2768,6 +2846,7 @@ schedule: weekly
             self.nested_tests()
             self.signal_tests()
             self.url_pipeline_tests()
+            self.slot_tests()
             self.command_tests()
             self.shim_tests()
 

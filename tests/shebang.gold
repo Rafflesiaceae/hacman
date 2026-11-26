@@ -1,11 +1,11 @@
 name: printf shebang-supported
 sandboxed: true
-sandbox-write-dir: /home/hacman-test/.cache/hacman/cmd-<identity-hash>.work
+sandbox-write-dir: /home/hacman-test/.cache/hacman/p-<source-path-hash>.work
 command: printf shebang-supported
-workdir: /home/hacman-test/.cache/hacman/cmd-<identity-hash>.work
+workdir: /home/hacman-test/.cache/hacman/p-<source-path-hash>.work
 run: /bin/sh -c <command>, in workdir
 record-when: the command exits 0
 schedule: never
 check-when: only with --force
 cache-identity: siml:<hash> hacman:<version>
-cache-file: /home/hacman-test/.cache/hacman/cmd-<identity-hash>
+cache-file: /home/hacman-test/.cache/hacman/p-<source-path-hash>

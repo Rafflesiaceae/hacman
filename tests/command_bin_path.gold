@@ -1,13 +1,13 @@
 name: rustup-updated-cargo
 sandboxed: true
-sandbox-write-dir: /home/hacman-test/.cache/hacman/cmd-<identity-hash>.work
+sandbox-write-dir: /home/hacman-test/.cache/hacman/p-<source-path-hash>.work
 command: rustup update stable
-workdir: /home/hacman-test/.cache/hacman/cmd-<identity-hash>.work
+workdir: /home/hacman-test/.cache/hacman/p-<source-path-hash>.work
 run: /bin/sh -c <command>, in workdir
 record-when: the command exits 0
 schedule: 1w
 check-when: 604800 seconds after the last run
 cache-identity: siml:<hash> hacman:<version>
-cache-file: /home/hacman-test/.cache/hacman/cmd-<identity-hash>
+cache-file: /home/hacman-test/.cache/hacman/p-<source-path-hash>
 bin-path: /home/hacman-test/.cargo/bin/cargo
 exec: bin-path, with every argument that followed FILE

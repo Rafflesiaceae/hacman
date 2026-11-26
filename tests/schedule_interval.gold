@@ -1,6 +1,6 @@
 name: half-hourly
 sandboxed: true
-sandbox-write-dir: /home/hacman-test/.cache/hacman/url-<identity-hash>.work
+sandbox-write-dir: /home/hacman-test/.cache/hacman/p-<source-path-hash>.work
 url: https://example.com/feed
 check: etag
 request: HEAD https://example.com/feed
@@ -8,5 +8,5 @@ compare: the ETag header, or Last-Modified when absent
 schedule: 30m
 check-when: 1800 seconds after the last run
 cache-identity: siml:<hash> hacman:<version>
-cache-file: /home/hacman-test/.cache/hacman/url-<identity-hash>
+cache-file: /home/hacman-test/.cache/hacman/p-<source-path-hash>
 install: (none - a change would only be reported)

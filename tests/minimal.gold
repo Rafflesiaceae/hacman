@@ -1,6 +1,6 @@
 name: https://example.com/artifact.tar.gz
 sandboxed: true
-sandbox-write-dir: /home/hacman-test/.cache/hacman/url-<identity-hash>.work
+sandbox-write-dir: /home/hacman-test/.cache/hacman/p-<source-path-hash>.work
 url: https://example.com/artifact.tar.gz
 check: etag
 request: HEAD https://example.com/artifact.tar.gz
@@ -8,5 +8,5 @@ compare: the ETag header, or Last-Modified when absent
 schedule: 1d
 check-when: 86400 seconds after the last run
 cache-identity: siml:<hash> hacman:<version>
-cache-file: /home/hacman-test/.cache/hacman/url-<identity-hash>
+cache-file: /home/hacman-test/.cache/hacman/p-<source-path-hash>
 install: (none - a change would only be reported)

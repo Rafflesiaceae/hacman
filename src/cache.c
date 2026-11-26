@@ -1,14 +1,23 @@
 /* The cache: what hacman last saw, one tiny file per watched thing.
  *
- * Below ~/.cache/hacman by default. A record is two lines:
+ * Below ~/.cache/hacman by default. A record is three lines:
  *
- *   #hacman-cache 1 <identity>
+ *   #hacman-cache 2 <identity>
  *   <last_check>\t<last_change>\t<mark>
+ *   source\t<canonical project file path, or "-">
  *
  * The identity line protects every cache lookup: a record whose identity does
  * not match is ignored rather than trusted (identity.c defines what it is made
- * of). Most file names hash that identity; embedded projects instead hash their
- * input path so edits reuse one record and work directory.
+ * of). The fast path only needs the first two lines; the source line exists
+ * for the cleanup (gc.c), which uses it to find out whether the project file
+ * still exists.
+ *
+ * Every project read from a file owns one slot, named after that file's
+ * canonical path: `p-<hash>` for the record, plus `.work` and `.lock`
+ * siblings. Edits and hacman upgrades change the identity, not the name, so
+ * they invalidate and then reuse the same slot instead of orphaning it. Input
+ * without a stable path (standard input, a pipe) has nothing to name a slot
+ * after and gets a content-addressed `c-<hash of identity>` slot instead.
  *
  * One file per record keeps the fast path down to a single small read. Slow
  * paths additionally take a per-record lock, so unrelated projects proceed
@@ -24,7 +33,7 @@
 #include <sys/stat.h>
 #include <unistd.h>
 
-#define HM_CACHE_MAGIC "#hacman-cache 1 "
+#define HM_CACHE_MAGIC "#hacman-cache 2 "
 
 static char record_buf[HM_RECORD_MAX];
 static char cache_dir_buf[HM_PATH_MAX + 1];
@@ -108,8 +117,7 @@ const char *hm_cache_dir(const char *override)
     return absolute_cache_dir(cache_dir_buf);
 }
 
-void hm_cache_init(hm_cache *c, const hm_project *p, const char *dir, const char *source_path,
-                   const char *identity)
+void hm_cache_init(hm_cache *c, const char *dir, const char *source_path, const char *identity)
 {
     char   hash[17];
     size_t o = 0;
@@ -122,19 +130,22 @@ void hm_cache_init(hm_cache *c, const hm_project *p, const char *dir, const char
 
     o              = append_str(c->identity, 0, sizeof(c->identity), identity);
     c->identity[o] = '\0';
-    o              = 0;
-    /* A file-backed embedded project owns one stable cache location. Its
-     * changing identity remains inside that record and invalidates it on the
-     * next load. Standard input has no stable path, so it keeps the
-     * content-addressed fallback. */
-    if (p->file_count > 0 && source_path != NULL) {
+
+    /* A project file owns one stable slot, whatever it contains: its changing
+     * identity stays inside the record and invalidates it on the next load.
+     * Input without a path keeps the content-addressed fallback. */
+    c->content_addressed = (source_path == NULL);
+    if (source_path != NULL) {
         hm_hash_hex(source_path, strlen(source_path), hash);
+        o = append_str(c->source, 0, sizeof(c->source), source_path);
     } else {
         hm_hash_hex(c->identity, strlen(c->identity), hash);
+        o = append_str(c->source, 0, sizeof(c->source), "-");
     }
+    c->source[o] = '\0';
 
-    o = append_str(c->key, 0, sizeof(c->key), (p->kind == HM_KIND_COMMAND) ? "cmd-" : "url-");
-    o = append_str(c->key, o, sizeof(c->key), hash);
+    o         = append_str(c->key, 0, sizeof(c->key), c->content_addressed ? "c-" : "p-");
+    o         = append_str(c->key, o, sizeof(c->key), hash);
     c->key[o] = '\0';
 
     o          = append_str(c->path, 0, sizeof(c->path), dir);
@@ -440,6 +451,12 @@ int hm_cache_save(const hm_cache *c)
     o = append_long(record_buf, o, sizeof(record_buf), c->last_change);
     o = append_str(record_buf, o, sizeof(record_buf), "\t");
     o = append_clean(record_buf, o, sizeof(record_buf), c->mark, strlen(c->mark));
+    o = append_str(record_buf, o, sizeof(record_buf), "\n");
+    /* Only the cleanup reads this line. A path with a tab or newline comes out
+     * altered; the cleanup notices that its hash no longer matches the record
+     * name and keeps such a slot rather than guessing. */
+    o = append_str(record_buf, o, sizeof(record_buf), "source\t");
+    o = append_clean(record_buf, o, sizeof(record_buf), c->source, strlen(c->source));
     o = append_str(record_buf, o, sizeof(record_buf), "\n");
 
     fd = open(tmp_path, O_WRONLY | O_CREAT | O_TRUNC, 0600);

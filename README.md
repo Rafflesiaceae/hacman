@@ -426,7 +426,7 @@ For a sandboxed URL project, a safe relative `bin-path` resolves inside its
 cache work directory. This lets an install script keep a cached tool without
 writing to `~/.local/bin` or another host directory.
 
-The install script always runs in the project's `<cache>/url-….work`
+The install script always runs in the project's `<cache>/p-….work`
 directory, sandboxed or not, and that directory is emptied before every
 install: an install only happens when the record is invalid (a new marker, no
 matching record, or a missing `bin-path`), so nothing from an earlier or
@@ -453,7 +453,7 @@ schedule: 12h
 | `sandboxed` | no | `true` | confine command writes to the project's cache `.work` directory |
 | `sandbox-write-dirs` | no | `[]` | additional absolute directory templates that a sandboxed command may write below |
 
-Every command runs in a project-specific `<cache>/cmd-….work` directory that
+Every command runs in a project-specific `<cache>/p-….work` directory that
 hacman owns, whether sandboxed or not; a `.siml` file cannot choose another
 working directory. The directory is exported as `HACMAN_WORKDIR`, and a command
 that needs host files reads them by absolute path, as `nixcfg-pull` does above.
@@ -556,7 +556,7 @@ missing, or when `--force` is used.
 `files` is a mapping from a filename to a literal block scalar. Filenames use
 SIML's mapping-key syntax (`[a-zA-Z_][a-zA-Z0-9_.-]*`); values must use `|`, so
 their bytes and line breaks are unambiguous. hacman writes every embedded file
-into the project's `<cache>/cmd-….work` directory, then runs the command there.
+into the project's `<cache>/p-….work` directory, then runs the command there.
 
 Materialization happens only immediately before a real command execution:
 cache hits, `--plan`, `--check-only`, `--dry-run`, and `--adopt` do not touch
@@ -564,11 +564,12 @@ the files. Embedded projects are input-fingerprinted rather than scheduled by
 default. Setting `schedule` explicitly also reruns their command at that
 interval, which is useful for cached download shims that need periodic update
 checks while retaining their executable in the generated work directory.
-The canonical absolute `.siml` path selects a stable cache record and work
-directory. The identity stored in that record covers the whole file, embedded
-files included; when the file is edited, hacman clears and reuses the work
-directory before the next normal build. Inputs read from standard input have
-no stable path and retain a content-addressed work directory.
+As for every project file, the canonical absolute `.siml` path selects a
+stable cache record and work directory. The identity stored in that record
+covers the whole file, embedded files included; when the file is edited, hacman
+clears and reuses the work directory before the next normal build. Inputs read
+from standard input have no stable path and use a content-addressed work
+directory instead.
 
 Unknown keys, a missing `url` and anything that would introduce a second
 project are hard errors, reported with a line number. Use `hacman --plan` to
@@ -585,15 +586,15 @@ clock, nor the network, so the same input always plans to the same bytes:
 $ hacman --plan examples/nixcfg-pull.siml
 name: nixcfg-pull
 sandboxed: true
-sandbox-write-dir: /home/you/.cache/hacman/cmd-c6cdf236f31c2010.work
+sandbox-write-dir: /home/you/.cache/hacman/p-c6cdf236f31c2010.work
 command: test -d "$TMPDIR/nixcfg/.git" || cp -a "$HOME/workspace/nixcfg" "$TMPDIR/nixcfg"; git -C "$TMPDIR/nixcfg" pull --ff-only && XDG_CACHE_HOME="$TMPDIR/xdg-cache" XDG_STATE_HOME="$TMPDIR/xdg-state" nix flake update --flake "$TMPDIR/nixcfg"
-workdir: /home/you/.cache/hacman/cmd-c6cdf236f31c2010.work
+workdir: /home/you/.cache/hacman/p-c6cdf236f31c2010.work
 run: /bin/sh -c <command>, in workdir
 record-when: the command exits 0
 schedule: 12h
 check-when: 43200 seconds after the last run
 cache-identity: siml:fb69132bdb7443ab hacman:f2d8969
-cache-file: /home/you/.cache/hacman/cmd-c6cdf236f31c2010
+cache-file: /home/you/.cache/hacman/p-c6cdf236f31c2010
 ```
 
 The plan is itself SIML, and its `install:` block is exactly what the installer
@@ -730,20 +731,25 @@ yet cover remain governed by normal Unix permissions.
 records live directly below it and each project gets a `<key>.work` directory
 for sandboxed writes. Embedded source trees, build directories, and binaries
 also live in that directory. `--cache DIR` and `$HACMAN_CACHE` can explicitly
-relocate the entire tree. It contains one tiny record per watched thing:
+relocate the entire tree. It contains one tiny record per project file:
 
 ```
-$ cat ~/.cache/hacman/cmd-e1afb450457ef858
-#hacman-cache 1 siml:fb69132bdb7443ab hacman:0.1.0+ca1874dad561cb2d
+$ cat ~/.cache/hacman/p-e1afb450457ef858
+#hacman-cache 2 siml:fb69132bdb7443ab hacman:0.1.0+ca1874dad561cb2d
 1786527549	1786527549
+source	/home/you/bin/nixcfg-pull
 ```
 
 The first line is the record's **identity**, the second is last check, last
-change and the recorded marker. Ordinary record names hash that identity;
-embedded projects instead hash the canonical input path so edits reuse one
-record and work directory. A record whose identity does not match is ignored
-rather than trusted, so a changed project rebuilds instead of inheriting the
-prior successful state.
+change and the recorded marker, the third the project file the record belongs
+to. The record's name hashes the canonical path of that file, so each project
+file owns exactly one record, one `.work` directory and one `.lock` file,
+together called its **slot**. A record whose identity does not match is
+ignored rather than trusted, so a changed project rebuilds instead of
+inheriting the prior successful state, and it does so in the same slot: edits
+and hacman upgrades never leave an abandoned work directory behind. Input
+without a stable path, standard input or a pipe such as `<(generate)`, gets a
+`c-…` slot named after its identity instead, and its record's source is `-`.
 
 The identity is a digest of every byte of the project file plus the version of
 the hacman running it (`src/identity.c`). Nothing is parsed or left out:
@@ -762,11 +768,12 @@ kernel, reloads the record after acquiring the lock, and skips duplicate work
 when the first invocation succeeded. The ordinary not-due path takes no lock,
 so serialization adds no syscall to cached shim launches.
 
-What shares a record follows from that: a byte-identical copy of a project
-file (or the same bytes on standard input) shares one last-run and one work
-directory, while files that differ in any byte, even only in `name`, never do.
-Embedded projects are the exception in the other direction: each input path
-owns one record and work directory, whatever its contents.
+What shares a record follows from that: every path that resolves to the same
+file, through symlinks or relative spellings, shares one slot, as in
+[one file, several programs](#one-file-several-programs). A copy of the file at
+another path is a separate project with its own slot and its own setup, even
+when it is byte-identical. The same bytes on standard input share one `c-…`
+slot.
 
 One file per record rather than one shared table means the fast path reads
 exactly the bytes it needs, and several hacman runs started in parallel — one
