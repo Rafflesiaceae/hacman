@@ -1,0 +1,42 @@
+#!/usr/bin/env hacman
+# Keep a private StyLua current, then format Lua files with commands such as
+# `./examples/stylua.siml --check .`.
+# StyLua's releases Atom feed also lists prerelease tags (e.g.
+# v2.5.2-input.2), so its first entry is not always the current release.
+# github.com/<repo>/releases/latest skips prereleases and redirects to the
+# current release's page, whose og:url meta tag names the tag. Scraping that
+# page avoids the GitHub API, whose unauthenticated rate limit is shared by
+# every project on this machine that polls it. Unpacking needs unzip(1).
+name: stylua
+url: https://github.com/JohnnyMorganz/StyLua/releases/latest
+check: version
+version-prefix: <meta property="og:url" content="/JohnnyMorganz/StyLua/releases/tag/
+version-suffix: "
+schedule: daily
+bin-path: stylua
+install: |
+  set -eu
+  echo "installing stylua $HACMAN_VERSION (was: ${HACMAN_PREVIOUS:-none})"
+
+  # The statically linked musl builds run regardless of the host's glibc.
+  case "$(uname -m)" in
+    x86_64|amd64) archive=stylua-linux-x86_64-musl.zip ;;
+    aarch64|arm64) archive=stylua-linux-aarch64-musl.zip ;;
+    *)
+      echo "stylua: unsupported Linux architecture: $(uname -m)" >&2
+      exit 1
+      ;;
+  esac
+
+  url="https://github.com/JohnnyMorganz/StyLua/releases/download/$HACMAN_VERSION/$archive"
+  tmp="$(mktemp -d)"
+  trap 'rm -rf "$tmp"' EXIT
+
+  curl -fsSL "$url" -o "$tmp/$archive"
+  # The archive holds just the executable; unzip may drop its mode bits.
+  unzip -q "$tmp/$archive" stylua -d "$tmp"
+  install -m755 "$tmp/stylua" stylua.next
+
+  # Replace the cached executable only after the new release runs successfully.
+  ./stylua.next --version >/dev/null
+  mv stylua.next stylua
