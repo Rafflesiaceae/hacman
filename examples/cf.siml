@@ -1,0 +1,86 @@
+#!/usr/bin/env hacman
+# Keep a private Cloudflare CLI (`cf`) current, then forward commands such as
+# `./examples/cf.siml auth login` to it.
+# cf is an npm package, so this needs the host's node and npm; the version cf
+# requires is in the `engines` field of its package.json.
+# hacman owns updates here: `cf self-update` cannot identify a package manager
+# for this private prefix and stops without changing anything.
+name: cf
+# The registry's `latest` manifest names the release tarball, which carries
+# the bare version (e.g. cf-1.1.0.tgz). That marker does not depend on how the
+# registry orders the manifest's keys.
+url: https://registry.npmjs.org/cf/latest
+check: version
+version-prefix: "tarball":"https://registry.npmjs.org/cf/-/cf-
+version-suffix: .tgz"
+schedule: daily
+bin-path: cf/bin/cf
+install: |
+  set -eu
+  echo "installing cf $HACMAN_VERSION (was: ${HACMAN_PREVIOUS:-none})"
+
+  # Recover the last good release if a previous replacement was interrupted.
+  previous="$PWD/.cf-previous"
+  if [ ! -d "$PWD/cf" ] && [ -d "$previous" ]; then
+    mv "$previous" "$PWD/cf"
+  fi
+  rm -rf "$previous"
+
+  for tool in node npm; do
+    if ! command -v "$tool" >/dev/null 2>&1; then
+      echo "cf: $tool is required but not on PATH" >&2
+      exit 1
+    fi
+  done
+
+  stage="$(mktemp -d "$PWD/.cf-update.XXXXXX")"
+  trap 'rm -rf "$stage"' EXIT
+
+  # npm caches and logs below ~/.npm by default, which a sandboxed install may
+  # not write to, so keep its cache in the stage and drop it with the stage.
+  export npm_config_cache="$stage/npm-cache"
+  export npm_config_update_notifier=false
+  export npm_config_fund=false
+  export npm_config_audit=false
+
+  # Install the exact observed release into a private prefix. npm checks every
+  # downloaded tarball against the registry's integrity hash. Dependency
+  # install scripts stay enabled: miniflare's workerd uses them to set up the
+  # native binary for this platform.
+  mkdir "$stage/cf"
+  npm install --prefix "$stage/cf" --omit=dev --no-package-lock \
+    "cf@$HACMAN_VERSION"
+
+  # Wrapper: run the package's entry point with the node found on PATH.
+  mkdir "$stage/cf/bin"
+  cat > "$stage/cf/bin/cf" <<'SH'
+  #!/bin/sh
+  set -eu
+  base="$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)"
+  exec node "$base/node_modules/cf/bin/cf" "$@"
+  SH
+  chmod 755 "$stage/cf/bin/cf"
+
+  # Verify the staged release runs and reports the observed version; this also
+  # fails if the host's node is older than cf supports.
+  reported="$("$stage/cf/bin/cf" --version)"
+  case "$reported" in
+    *"$HACMAN_VERSION"*) ;;
+    *)
+      echo "cf: expected $HACMAN_VERSION, got: $reported" >&2
+      exit 1
+      ;;
+  esac
+
+  # Rotate only after the new release passes verification.
+  if [ -d "$PWD/cf" ]; then
+    mv "$PWD/cf" "$previous"
+  fi
+  if mv "$stage/cf" "$PWD/cf"; then
+    rm -rf "$previous"
+  else
+    if [ -d "$previous" ]; then
+      mv "$previous" "$PWD/cf"
+    fi
+    exit 1
+  fi
