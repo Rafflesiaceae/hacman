@@ -1,0 +1,63 @@
+#!/usr/bin/env hacman
+# Keep a private Buck2 current, then forward commands such as
+# `./examples/buck2.siml build //...` to it.
+# Buck2 publishes a dated release (e.g. 2026-12-15) twice a month, next to a
+# `latest` release that is rebuilt from trunk several times a day. Follow the
+# dated releases: they are the ones meant to be pinned.
+# Read the tag off the public releases Atom feed rather than the GitHub API,
+# whose unauthenticated rate limit is shared by every project on this machine
+# that polls it. The feed lists `latest` first and also carries unrelated
+# crate tags (e.g. allocative-v0.3.7), so the prefix ends in the century
+# digits `20` to match only dated tags; the install script restores them.
+# Unpacking needs zstd(1).
+name: buck2
+url: https://github.com/meta/buck2/releases.atom
+check: version
+version-prefix: <link rel="alternate" type="text/html" href="https://github.com/meta/buck2/releases/tag/20
+version-suffix: "/>
+schedule: daily
+bin-path: buck2
+install: |
+  set -eu
+  # The prefix consumed the leading `20` of the tag, e.g. 26-12-15.
+  tag="20$HACMAN_VERSION"
+  previous="${HACMAN_PREVIOUS:+20$HACMAN_PREVIOUS}"
+  echo "installing buck2 $tag (was: ${previous:-none})"
+
+  # Refuse anything that is not a dated tag before building a URL from it.
+  case "$tag" in
+    [0-9][0-9][0-9][0-9]-[0-9][0-9]-[0-9][0-9]) ;;
+    *)
+      echo "buck2: unexpected release tag: $tag" >&2
+      exit 1
+      ;;
+  esac
+
+  if ! command -v zstd >/dev/null 2>&1; then
+    echo "buck2: zstd is required but not on PATH" >&2
+    exit 1
+  fi
+
+  # The statically linked musl builds run regardless of the host's glibc.
+  case "$(uname -m)" in
+    x86_64|amd64) asset=buck2-x86_64-unknown-linux-musl.zst ;;
+    aarch64|arm64) asset=buck2-aarch64-unknown-linux-musl.zst ;;
+    *)
+      echo "buck2: unsupported Linux architecture: $(uname -m)" >&2
+      exit 1
+      ;;
+  esac
+
+  url="https://github.com/meta/buck2/releases/download/$tag/$asset"
+  tmp="$(mktemp -d)"
+  trap 'rm -rf "$tmp"' EXIT
+
+  # The asset is the bare executable compressed with zstd, whose frame
+  # checksum makes a truncated or corrupted download fail to decompress.
+  curl -fsSL "$url" -o "$tmp/$asset"
+  zstd -q -d "$tmp/$asset" -o "$tmp/buck2"
+  install -m755 "$tmp/buck2" buck2.next
+
+  # Replace the cached executable only after the new release runs successfully.
+  ./buck2.next --version >/dev/null
+  mv buck2.next buck2
